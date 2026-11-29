@@ -1,7 +1,8 @@
 """Versioned media generation contract.
 
 Standalone by design: nothing here imports the rest of ``inference_lab``, so
-the package can be installed on its own by applications (``video-studio``).
+the package can be installed on its own by applications (``video-studio``)
+as the top-level ``media_contract`` distribution; see ``README.md`` here.
 """
 
 from .client import JobStatus, MediaClient, MediaJob, WaitOutcome
@@ -17,10 +18,12 @@ from .schema import (
     ASSET_ID_PATTERN, MEDIA_KINDS, MEDIA_TYPES, RESERVED_MEDIA_KINDS, AssetRef, GuideClip, MediaGenerationRequest,
     MediaGenerationResult, MediaKind, asset_hex, check_asset_upload,
 )
-from .version import CONTRACT_VERSION, MEDIA_CONTRACT_VERSION
+from .version import CONTRACT_VERSION, MEDIA_CONTRACT_VERSION, PACKAGE_VERSION
+
+__version__ = PACKAGE_VERSION
 
 __all__ = [
-    "CONTRACT_VERSION", "MEDIA_CONTRACT_VERSION",
+    "CONTRACT_VERSION", "MEDIA_CONTRACT_VERSION", "PACKAGE_VERSION", "__version__",
     "AssetRef", "GuideClip", "MediaGenerationRequest", "MediaGenerationResult", "MediaKind",
     "MEDIA_KINDS", "RESERVED_MEDIA_KINDS", "MEDIA_TYPES", "ASSET_ID_PATTERN", "asset_hex", "check_asset_upload",
     "JobStatus", "MediaClient", "MediaJob", "WaitOutcome",
