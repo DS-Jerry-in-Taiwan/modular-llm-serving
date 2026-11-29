@@ -51,9 +51,17 @@ class LocalMediaJob:
 
 
 class LocalMediaClient:
+    """In-process client over one ``AdmissionQueue`` and one ``AssetStore``.
+
+    The client attaches ``assets`` to the queue as its media asset store, so a
+    submitted job's input assets stay pinned (safe from eviction) until the
+    job is terminal.  A queue already bound to another store is refused.
+    """
+
     def __init__(self, queue: AdmissionQueue, assets: AssetStore):
         self.queue = queue
         self.assets = assets
+        queue.use_media_assets(assets)
 
     def put_asset(self, data: bytes, media_type: str) -> AssetRef:
         return self.assets.put(data, media_type)
@@ -71,6 +79,7 @@ class LocalMediaClient:
         return LocalMediaJob(handle)
 
     def get(self, request_id: str) -> LocalMediaJob | None:
+        """Return the media job for ``request_id``; text jobs share the ID space but are ``None`` here."""
         handle = self.queue.get(request_id)
         if handle is None or not isinstance(handle.request, MediaGenerationRequest):
             return None
