@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "config_id": "fake-t2v",
+  "description": "GPU-free fake media engine for tests; writes a fixed tiny MP4 and needs no model files.",
+  "engine_kind": "fake-media",
+  "engine": {
+    "name": "modular-llm-serving",
+    "repository": "DS-Jerry-in-Taiwan/modular-llm-serving",
+    "revision": "b155d1dacef9ce4c4906130494406d278b118fdd"
+  },
+  "custom_nodes": [],
+  "models": [],
+  "launch_flags": [],
+  "graph_template": null,
+  "supported_kinds": ["t2v", "extend", "flf"],
+  "defaults": {"steps": 8, "fps": 24},
+  "limits": {
+    "min_side": 256,
+    "max_side": 1280,
+    "side_multiple": 32,
+    "max_pixels": 921600,
+    "min_frames": 5,
+    "max_frames": 121,
+    "frames_modulus": 4,
+    "frames_offset": 1,
+    "min_steps": 1,
+    "max_steps": 50,
+    "supports_audio": true
+  }
+}
