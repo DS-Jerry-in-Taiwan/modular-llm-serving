@@ -181,6 +181,8 @@ inference_lab/
 │   ├── streaming.py          # ordered chunks and terminal event
 │   └── observability.py      # correlated events, metrics, redaction
 ├── v2_contracts/             # request/response/event/error schemas
+├── media_contract/           # media contract + clients; pip-installable alone (README inside)
+├── pyproject.toml            # builds ONLY media_contract (`#subdirectory=inference_lab`)
 ├── llmops/
 │   ├── durable.py             # SQLite job ledger and recovery
 │   ├── ci_gate.py             # offline acceptance gate
