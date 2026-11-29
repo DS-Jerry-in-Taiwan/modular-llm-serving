@@ -197,7 +197,17 @@ class AdmissionQueue:
     ``unknown_config``.  Media jobs run through ``media_runner(engine, request,
     cancel_event)`` or, by default, the engine's ``run`` method.  Before any
     job runs the worker calls ``supervisor.ensure(job_profile)``; text jobs use
-    ``text_profile``.
+    ``text_profile``.  Because only the worker calls ``ensure`` and it runs one
+    job at a time, an engine switch happens only between jobs, never while a
+    job is running.
+
+    Idle release: once no job has been queued or running for ``idle_seconds``
+    (default 600, ``None`` disables) measured on ``clock``, the worker stops
+    the resident engine; the next job starts it again through ``ensure``.  The
+    worker waits on its condition with a timeout computed from ``clock``,
+    capped at ``idle_poll_seconds`` when given (so an injected clock that does
+    not advance with real time is re-read).  :meth:`release_if_idle` performs
+    the same check synchronously.
     """
 
     def __init__(
@@ -213,6 +223,8 @@ class AdmissionQueue:
         media_validator: MediaValidator | None = None,
         media_runner: Runner | None = None,
         text_profile: Any = TEXT_PROFILE,
+        idle_seconds: float | None = 600.0,
+        idle_poll_seconds: float | None = None,
     ) -> None:
         if not isinstance(supervisor, ResidentSupervisor):
             raise TypeError("supervisor must be a ResidentSupervisor")
@@ -226,6 +238,10 @@ class AdmissionQueue:
             raise TypeError("cleanup must be callable")
         if any(hook is not None and not callable(hook) for hook in (media_validator, media_runner)):
             raise TypeError("media_validator and media_runner must be callable")
+        for name, value in (("idle_seconds", idle_seconds), ("idle_poll_seconds", idle_poll_seconds)):
+            if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))
+                                      or not math.isfinite(value) or value <= 0):
+                raise ValueError(f"{name} must be a positive finite number or None")
 
         self.supervisor = supervisor
         self.context_size = context_size
@@ -237,6 +253,9 @@ class AdmissionQueue:
         self.media_validator = media_validator
         self.media_runner = media_runner
         self.text_profile = text_profile
+        self.idle_seconds = idle_seconds
+        self.idle_poll_seconds = idle_poll_seconds
+        self._idle_since = clock()
         self._condition = threading.Condition(threading.RLock())
         self._pending: Deque[_Job] = deque()
         self._jobs: dict[str, _Job] = {}
@@ -393,11 +412,56 @@ class AdmissionQueue:
 
     close = shutdown
 
+    def release_if_idle(self) -> bool:
+        """Stop the resident engine if the queue has been idle for ``idle_seconds``.
+
+        Idle means no queued and no running job since the last job finished
+        (or since the queue was created).  Returns whether an engine was
+        stopped.  The check and the stop happen under the queue lock, so no
+        job can start on the engine being released; the next job starts a
+        fresh engine through ``supervisor.ensure``.
+        """
+
+        with self._condition:
+            if self._idle_remaining_locked() != 0.0:
+                return False
+            if self.supervisor.state is not EngineState.READY:
+                return False
+            self.supervisor.stop(reason="idle")
+            return True
+
+    def _idle_remaining_locked(self) -> float | None:
+        """Seconds until idle release is due; ``None`` when it cannot become due."""
+
+        if self.idle_seconds is None or self._active is not None:
+            return None
+        if any(job.status is AdmissionStatus.QUEUED for job in self._pending):
+            return None
+        return max(0.0, self._idle_since + self.idle_seconds - self.clock())
+
+    def _wait_for_work_locked(self) -> None:
+        """Block until work arrives or the queue closes, releasing an idle engine."""
+
+        while not self._pending and not self._closed:
+            remaining = None
+            if self.supervisor.state is EngineState.READY:
+                remaining = self._idle_remaining_locked()
+            if remaining == 0.0:
+                try:
+                    self.release_if_idle()
+                except Exception:
+                    # A failed stop leaves the supervisor FAILED (not READY);
+                    # the next job's ``ensure`` reports and recovers from it.
+                    pass
+                continue
+            if remaining is not None and self.idle_poll_seconds is not None:
+                remaining = min(remaining, self.idle_poll_seconds)
+            self._condition.wait(remaining)
+
     def _work(self) -> None:
         while True:
             with self._condition:
-                while not self._pending and not self._closed:
-                    self._condition.wait()
+                self._wait_for_work_locked()
                 if not self._pending and self._closed:
                     return
                 job = self._pending.popleft()
@@ -412,6 +476,7 @@ class AdmissionQueue:
             with self._condition:
                 if self._active is job:
                     self._active = None
+                self._idle_since = self.clock()
                 self._condition.notify_all()
 
     def _execute(self, job: _Job) -> None:
