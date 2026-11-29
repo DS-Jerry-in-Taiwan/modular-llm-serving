@@ -15,7 +15,8 @@ from ..telemetry import ResourceSampler, response_metrics, gpu_probe
 from ..runtime import LocalServer, RuntimeFailure, RunCancelled, runtime_identity
 from ..artifacts import new_run, write_json_new
 from ..llmops.durable import DurableJobStore, EvidenceRef, DurableJobError
-from ..serving import InMemoryEventSink, ObservationRecorder, ResidentSupervisor, stream_events
+from ..serving import (TEXT_PROFILE, InMemoryEventSink, ObservationRecorder, ResidentSupervisor,
+                       SupervisorError, profile_key, stream_events)
 from ..serving.admission import AdmissionQueue, AdmissionRejected, AdmissionStatus
 from ..v2_contracts import ErrorEnvelope, InferenceRequest, InferenceResponse
 from ..v2_metrics import ResidentRequestMeasurement
@@ -352,7 +353,7 @@ class ResidentDemoManager:
         self.closing = False
         self.status, self.error, self.identity = ("checking" if verify_async else "ready"), None, None
         self.engine_factory = engine_factory or self._default_factory
-        self.supervisor = ResidentSupervisor(self.engine_factory)
+        self.supervisor = ResidentSupervisor(self._engine_for_profile, default_profile=TEXT_PROFILE)
         self.queue = AdmissionQueue(self.supervisor, context_size=self.context_size,
                                     max_queue=max_queue, runner=self._run_request,
                                     cleanup=self._finish_request)
@@ -361,6 +362,13 @@ class ResidentDemoManager:
             self.identity_worker.start()
         else:
             self.identity_worker = None
+
+    def _engine_for_profile(self, profile):
+        # This manager serves only the single text profile; media profiles
+        # arrive with their own engine adapters in later work.
+        if profile_key(profile) != profile_key(TEXT_PROFILE):
+            raise SupervisorError("unsupported engine profile")
+        return self.engine_factory()
 
     def _default_factory(self):
         # Allocate one immutable evidence directory per engine instance.  A
