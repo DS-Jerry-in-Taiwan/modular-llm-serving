@@ -506,6 +506,7 @@ class ComfyUIEngine:
             first_image=names.get("first_image"), last_image=names.get("last_image"),
             guide_video=names.get("guide"), guide_at_frame=guide.at_frame if guide is not None else 0,
             guide_frames=self.profile.defaults.guide_frames if guide is not None else None,
+            negative_prompt=self.profile.defaults.negative_prompt,
         )
         graph = build_graph(template.name, self.model_names(), params)
         state.graph_sha256 = hashlib.sha256(canonical_json(graph)).hexdigest()

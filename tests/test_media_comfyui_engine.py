@@ -100,7 +100,7 @@ def expected_graph(request_id="h3-1", *, prompt="a red fox in snow", width=832, 
         "14": {"class_type": "CreateVideo", "inputs": {"images": ["12", 0], "fps": 24}},
         "15": {"class_type": "SaveVideo", "inputs": {"video": ["14", 0],
                                                       "filename_prefix": f"inference-lab/{CONFIG_ID}/{request_id}",
-                                                      "format": "mp4", "codec": "h264"}},
+                                                      "format": "auto", "codec": "auto"}},
     }
     if with_audio:
         graph["4"] = {"class_type": "VAELoader", "inputs": {"vae_name": "h3_audio_vae.safetensors"}}

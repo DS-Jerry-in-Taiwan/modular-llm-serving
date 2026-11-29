@@ -58,7 +58,7 @@ def build_h3_t2v(models: Mapping[str, str], params: Any) -> dict[str, Any]:
         video_inputs["audio"] = ["13", 0]
     graph["14"] = {"class_type": "CreateVideo", "inputs": video_inputs}
     graph[OUTPUT_NODE] = {"class_type": "SaveVideo", "inputs": {
-        "video": ["14", 0], "filename_prefix": params.filename_prefix, "format": "mp4", "codec": "h264"}}
+        "video": ["14", 0], "filename_prefix": params.filename_prefix, "format": "auto", "codec": "auto"}}
     return graph
 
 

@@ -21,7 +21,7 @@ OUTPUT_NODE = "21"
 STAGE1_SIGMAS = "1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0"
 GUIDE_STRENGTH = 0.7
 IMAGE_COMPRESSION = 18
-#: Negative conditioning text.  Left empty: applications own all prompt text.
+#: Negative conditioning text when the profile sets none (``defaults.negative_prompt``).
 NEGATIVE_PROMPT = ""
 
 
@@ -55,7 +55,7 @@ def build_ltx25_flf(models: Mapping[str, str], params: Any) -> dict[str, Any]:
         "3": {"class_type": "VAELoader", "inputs": {"vae_name": models["vae"]}},
         "4": {"class_type": "VAELoader", "inputs": {"vae_name": models["audio_vae"]}},
         "5": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": params.prompt}},
-        "6": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": NEGATIVE_PROMPT}},
+        "6": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": params.negative_prompt or NEGATIVE_PROMPT}},
         "7": {"class_type": "LTXVConditioning", "inputs": {"positive": ["5", 0], "negative": ["6", 0],
                                                             "frame_rate": float(params.fps)}},
         "8": {"class_type": "EmptyLTXVLatentVideo", "inputs": {"width": params.width, "height": params.height,
@@ -89,7 +89,7 @@ def build_ltx25_flf(models: Mapping[str, str], params: Any) -> dict[str, Any]:
         video_inputs["audio"] = ["19", 0]
     graph["20"] = {"class_type": "CreateVideo", "inputs": video_inputs}
     graph[OUTPUT_NODE] = {"class_type": "SaveVideo", "inputs": {
-        "video": ["20", 0], "filename_prefix": params.filename_prefix, "format": "mp4", "codec": "h264"}}
+        "video": ["20", 0], "filename_prefix": params.filename_prefix, "format": "auto", "codec": "auto"}}
     return graph
 
 

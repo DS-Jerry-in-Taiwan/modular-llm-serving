@@ -38,6 +38,8 @@ class GraphParams:
     guide_at_frame: int = 0
     #: Frames taken from the end of the guide clip (profile default); ``None`` uses the whole clip.
     guide_frames: int | None = None
+    #: Negative conditioning text from the profile defaults (templates that take one); ``None`` = empty.
+    negative_prompt: str | None = None
 
 
 @dataclass(frozen=True)

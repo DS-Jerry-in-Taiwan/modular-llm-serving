@@ -150,15 +150,18 @@ class ProfileDefaults:
     fps: int
     #: ``extend``: how many frames from the end of the guide clip are anchored (``None`` = the whole clip).
     guide_frames: int | None = None
+    #: Negative conditioning text for templates that take one (server-side, never from a request).
+    negative_prompt: str | None = None
 
     @classmethod
     def from_dict(cls, data: Any) -> "ProfileDefaults":
-        data = _object(data, "defaults", {"steps", "fps"}, {"guide_frames"})
+        data = _object(data, "defaults", {"steps", "fps"}, {"guide_frames", "negative_prompt"})
         guide_frames = data.get("guide_frames")
         if guide_frames is not None:
             guide_frames = _int(guide_frames, "defaults.guide_frames", 1, MAX_FRAMES)
         return cls(_int(data["steps"], "defaults.steps", MIN_STEPS, MAX_STEPS),
-                   _int(data["fps"], "defaults.fps", 1, 120), guide_frames)
+                   _int(data["fps"], "defaults.fps", 1, 120), guide_frames,
+                   _text(data.get("negative_prompt"), "defaults.negative_prompt", optional=True))
 
 
 @dataclass(frozen=True)

@@ -18,6 +18,7 @@ from ..llmops.durable import DurableJobStore, EvidenceRef, DurableJobError
 from ..serving import (TEXT_PROFILE, InMemoryEventSink, ObservationRecorder, ResidentSupervisor,
                        SupervisorError, profile_key, stream_events)
 from ..serving.admission import AdmissionQueue, AdmissionRejected, AdmissionStatus
+from ..media_contract import MediaGenerationRequest
 from ..v2_contracts import ErrorEnvelope, InferenceRequest, InferenceResponse
 from ..v2_metrics import ResidentRequestMeasurement
 
@@ -325,7 +326,9 @@ class ResidentDemoManager:
 
     def __init__(self, binary, model, output_root, config, *, engine_factory=None,
                  state_path=None, max_queue=16, request_timeout=1200,
-                 source_commit=None, sink=None, verify_async=True):
+                 source_commit=None, sink=None, verify_async=True,
+                 media_engine_factory=None, media_validator=None, media_warmup=None,
+                 idle_seconds=600.0):
         self.binary, self.model, self.output_root = Path(binary), Path(model), Path(output_root)
         self.config = copy.deepcopy(config)
         self.output_root.mkdir(parents=True, exist_ok=True)
@@ -353,22 +356,36 @@ class ResidentDemoManager:
         self.closing = False
         self.status, self.error, self.identity = ("checking" if verify_async else "ready"), None, None
         self.engine_factory = engine_factory or self._default_factory
+        # Media mode: the same supervisor and FIFO also serve media engine
+        # profiles (``media_engine_factory(profile)``); ``media_warmup()``
+        # verifies media model files before the service reports ready.
+        self.media_engine_factory = media_engine_factory
+        self.media_warmup = media_warmup
+        self.media_models = None
         self.supervisor = ResidentSupervisor(self._engine_for_profile, default_profile=TEXT_PROFILE)
         self.queue = AdmissionQueue(self.supervisor, context_size=self.context_size,
                                     max_queue=max_queue, runner=self._run_request,
-                                    cleanup=self._finish_request)
+                                    cleanup=self._finish_request, media_validator=media_validator,
+                                    idle_seconds=idle_seconds)
+        self.identity_worker = None
         if verify_async:
-            self.identity_worker = threading.Thread(target=self.verify, daemon=True)
-            self.identity_worker.start()
-        else:
-            self.identity_worker = None
+            self.start_verification()
+
+    def start_verification(self):
+        """Run :meth:`verify` in the background; the service reports ``checking`` until it ends."""
+        with self.lock:
+            self.status, self.error = "checking", None
+        self.identity_worker = threading.Thread(target=self.verify, daemon=True)
+        self.identity_worker.start()
 
     def _engine_for_profile(self, profile):
-        # This manager serves only the single text profile; media profiles
-        # arrive with their own engine adapters in later work.
-        if profile_key(profile) != profile_key(TEXT_PROFILE):
+        # The text profile is the owned llama-server; every other profile is
+        # a media engine profile, served only in media mode.
+        if profile_key(profile) == profile_key(TEXT_PROFILE):
+            return self.engine_factory()
+        if self.media_engine_factory is None:
             raise SupervisorError("unsupported engine profile")
-        return self.engine_factory()
+        return self.media_engine_factory(profile)
 
     def _default_factory(self):
         # Allocate one immutable evidence directory per engine instance.  A
@@ -386,6 +403,13 @@ class ResidentDemoManager:
                 "model": verify_model(self.model, self.config["model"]),
                 "runtime": runtime_identity(self.binary, self.config["runtime"]["revision"]),
             }
+            if self.media_warmup is not None:
+                # Hash media model files now so no multi-GB hash runs inside a
+                # media submit.  A bad media model blocks only its profile
+                # (admission still rejects it as model_unavailable), not text.
+                media_models = self.media_warmup()
+                with self.lock:
+                    self.media_models = dict(media_models)
             with self.lock:
                 self.identity, self.status, self.error = identity, "ready", None
         except Exception as exc:
@@ -403,7 +427,22 @@ class ResidentDemoManager:
                     "max_prompt_chars": 3000, "min_tokens": 1,
                     "max_tokens": 4096, "context_size": self.context_size,
                 },
+                **({"media_models": {config_id: ("verified" if problem is None else "unavailable")
+                                     for config_id, problem in self.media_models.items()}}
+                   if self.media_models is not None else {}),
+                "engine": self.engine_info(),
             }
+
+    def engine_info(self, max_events=50):
+        """Resident engine state, switch count and the latest lifecycle events (no paths, no logs)."""
+        supervisor = self.supervisor
+        current = supervisor.current_profile
+        def label(value):
+            return None if value is None else str(value)
+        events = [{"kind": e.kind, "profile": label(e.profile), "at": e.at, "from_profile": label(e.from_profile),
+                   "started_at": e.started_at, "reason": e.reason} for e in supervisor.events[-max_events:]]
+        return {"state": supervisor.state.value, "profile": label(None if current is None else profile_key(current)),
+                "switch_count": supervisor.switch_count, "events": events}
 
     @staticmethod
     def _error(code, message, request_id=None, retryable=False):
@@ -627,6 +666,10 @@ class ResidentDemoManager:
         return "".join(chunks), chunks
 
     def _finish_request(self, request, value, error, cancellation):
+        if isinstance(request, MediaGenerationRequest):
+            # Media jobs keep their state in the admission queue and their
+            # evidence in the media engine; the text job ledger is not theirs.
+            return
         observation = self.observations.get(request.request_id)
         if observation is not None:
             observation.generation_complete()

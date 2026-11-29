@@ -149,7 +149,7 @@ def expected_flf_graph(first_name, last_name, request_id="flf-1", *, width=832, 
         "20": {"class_type": "CreateVideo", "inputs": {"images": ["18", 0], "fps": 24.0}},
         "21": {"class_type": "SaveVideo", "inputs": {"video": ["20", 0],
                                                       "filename_prefix": f"inference-lab/{LTX_ID}/{request_id}",
-                                                      "format": "mp4", "codec": "h264"}},
+                                                      "format": "auto", "codec": "auto"}},
     }
     if with_audio:
         graph["19"] = {"class_type": "LTXVAudioVAEDecode", "inputs": {"samples": ["16", 1], "audio_vae": ["4", 0]}}

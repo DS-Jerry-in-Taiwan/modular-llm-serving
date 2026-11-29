@@ -18,7 +18,9 @@ from ..media_contract import (
     MediaError, MediaGenerationRequest,
 )
 from ..media_contract.http_client import JOB_NOT_FOUND, MEDIA_PREFIX
+from ..media.profiles import DEFAULT_PROFILE_DIR
 from .jobs import DemoManager, ResidentDemoManager
+from .media_mode import DEFAULT_COMFYUI_PORT, MediaModeConfig, build_media_mode
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -362,16 +364,43 @@ def main(argv=None):
     parser.add_argument("--execution-mode", choices=("cold", "resident"), default="cold")
     parser.add_argument("--state-path", type=Path, default=None,
                         help="SQLite V2 job ledger path (resident mode only)")
+    media = parser.add_argument_group("media mode (resident only): one queue and supervisor for text and media")
+    media.add_argument("--media", action="store_true",
+                       help="also serve /api/v2/media through ComfyUI engine profiles")
+    media.add_argument("--resident-config", type=Path, default=None,
+                       help="text config for resident mode (default: --baseline-config)")
+    media.add_argument("--comfyui-dir", type=Path, default=Path.home() / "apps/ComfyUI")
+    media.add_argument("--comfyui-python", type=Path, default=None, help="default: <comfyui-dir>/venv/bin/python")
+    media.add_argument("--comfyui-port", type=int, default=DEFAULT_COMFYUI_PORT)
+    media.add_argument("--models-root", type=Path, default=None, help="default: <comfyui-dir>/models")
+    media.add_argument("--profile-dir", type=Path, default=DEFAULT_PROFILE_DIR)
+    media.add_argument("--asset-root", type=Path, default=None, help="default: INFERENCE_LAB_ASSET_ROOT or ~/.cache/inference-lab/assets")
+    media.add_argument("--idle-seconds", type=float, default=600.0, help="stop the resident engine after this idle time")
     args = parser.parse_args(argv)
     if not 0 <= args.port <= 65535:
         parser.error("port must be 0–65535")
+    if args.media and args.execution_mode != "resident":
+        parser.error("--media needs --execution-mode resident")
+    if not 0 < args.comfyui_port <= 65535 or args.comfyui_port == args.port:
+        parser.error("--comfyui-port must be 1–65535 and differ from --port")
+    if not args.idle_seconds > 0:
+        parser.error("--idle-seconds must be positive")
     baseline_config = load_config(args.baseline_config)
+    media_client = None
     if args.execution_mode == "resident":
-        manager = ResidentDemoManager(args.binary, args.model, args.output_root, baseline_config,
-                                       state_path=args.state_path)
+        resident_config = load_config(args.resident_config) if args.resident_config else baseline_config
+        if args.media:
+            mode = build_media_mode(args.binary, args.model, args.output_root, resident_config, MediaModeConfig(
+                comfyui_dir=args.comfyui_dir, comfyui_python=args.comfyui_python, comfyui_port=args.comfyui_port,
+                models_root=args.models_root, profile_dir=args.profile_dir, asset_root=args.asset_root,
+                idle_seconds=args.idle_seconds), state_path=args.state_path)
+            manager, media_client = mode.manager, mode.client
+        else:
+            manager = ResidentDemoManager(args.binary, args.model, args.output_root, resident_config,
+                                           state_path=args.state_path)
     else:
         manager = DemoManager(args.binary, args.model, args.output_root, baseline_config, load_config(args.optimized_config))
-    server = DemoHTTPServer(("127.0.0.1", args.port), handler_for(manager))
+    server = DemoHTTPServer(("127.0.0.1", args.port), handler_for(manager, media_client=media_client))
     def shutdown_signal(signum, frame):
         # shutdown() must run outside serve_forever's thread.
         threading.Thread(target=server.shutdown, daemon=True).start()

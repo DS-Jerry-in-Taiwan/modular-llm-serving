@@ -21,8 +21,10 @@ profiles) only get the ``unknown_config`` check.
 """
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
+import re
 import threading
 from typing import Any, Callable, Mapping
 
@@ -37,6 +39,7 @@ from .profiles import EngineProfile, ModelPin
 
 AssetExists = Callable[[str], bool]
 AssetLookup = Callable[[str], "AssetRef | None"]
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 
 class ModelVerifier:
@@ -45,13 +48,57 @@ class ModelVerifier:
     Size is checked on every call (one ``stat``).  The SHA-256 is computed
     lazily, once per ``(path, size, mtime_ns)``, and the verdict cached, so a
     multi-GB file is hashed only when it first appears or changes.
+
+    With ``cache_path`` the digests also persist across restarts as a small
+    local JSON file keyed by the same ``(path, size, mtime_ns)`` triple, so a
+    restarted server does not rehash unchanged files.  A missing, unreadable
+    or malformed cache file is ignored (everything is hashed again); a file
+    whose size or mtime changed is always rehashed.  :meth:`warm` hashes every
+    model of a catalog up front (at server start) so no multi-GB hash runs
+    inside ``submit``.
     """
 
-    def __init__(self, models_root: str | os.PathLike[str], *, hasher: Callable[[Path], str] = sha256_file):
+    CACHE_SCHEMA = 1
+
+    def __init__(self, models_root: str | os.PathLike[str], *, hasher: Callable[[Path], str] = sha256_file,
+                 cache_path: str | os.PathLike[str] | None = None):
         self.models_root = Path(models_root)
         self._hasher = hasher
         self._lock = threading.Lock()
         self._digests: dict[tuple[str, int, int], str] = {}
+        self.cache_path = Path(cache_path) if cache_path is not None else None
+        self._load_cache()
+
+    def _load_cache(self) -> None:
+        if self.cache_path is None:
+            return
+        try:
+            data = json.loads(self.cache_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError):
+            return
+        if not isinstance(data, dict) or data.get("schema_version") != self.CACHE_SCHEMA:
+            return
+        for entry in data.get("entries") or []:
+            if not isinstance(entry, dict):
+                continue
+            path, size, mtime, digest = (entry.get(k) for k in ("path", "size", "mtime_ns", "sha256"))
+            if (isinstance(path, str) and type(size) is int and type(mtime) is int and isinstance(digest, str)
+                    and _SHA256.fullmatch(digest)):
+                self._digests[(path, size, mtime)] = digest
+
+    def _save_cache_locked(self) -> None:
+        if self.cache_path is None:
+            return
+        entries = [{"path": path, "size": size, "mtime_ns": mtime, "sha256": digest}
+                   for (path, size, mtime), digest in sorted(self._digests.items())]
+        data = json.dumps({"schema_version": self.CACHE_SCHEMA, "entries": entries}, indent=1, sort_keys=True)
+        try:
+            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.cache_path.with_name(self.cache_path.name + ".tmp")
+            tmp.write_text(data + "\n", encoding="utf-8")
+            os.replace(tmp, self.cache_path)
+        except OSError:
+            pass  # the cache is an optimisation; verification itself already succeeded
 
     def problem(self, model: ModelPin) -> str | None:
         """``None`` if ``model`` is present and matches its pin, else a reason."""
@@ -74,6 +121,7 @@ class ModelVerifier:
                 return f"model file {model.path} cannot be read"
             with self._lock:
                 self._digests[key] = digest
+                self._save_cache_locked()
         if digest != model.sha256:
             return f"model file {model.path} does not match its pinned SHA-256"
         return None
@@ -83,6 +131,19 @@ class ModelVerifier:
             reason = self.problem(model)
             if reason is not None:
                 raise AdmissionRejected(MODEL_UNAVAILABLE, reason)
+
+    def warm(self, profiles: Mapping[str, Any]) -> dict[str, str | None]:
+        """Verify every model of every :class:`EngineProfile` in ``profiles`` now.
+
+        Returns ``{config_id: None}`` for a verified profile, else its first
+        problem.  Profiles without model files are reported as verified.
+        """
+        verdicts: dict[str, str | None] = {}
+        for config_id, profile in sorted(profiles.items()):
+            if not isinstance(profile, EngineProfile):
+                continue
+            verdicts[config_id] = next((reason for reason in map(self.problem, profile.models) if reason), None)
+        return verdicts
 
 
 def _check_parameters(request: MediaGenerationRequest, profile: EngineProfile) -> None:
