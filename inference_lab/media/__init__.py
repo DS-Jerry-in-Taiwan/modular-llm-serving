@@ -3,9 +3,11 @@
 from .assets import AssetStore
 from .fake_engine import FakeMediaEngine
 from .local_client import LocalMediaClient, LocalMediaJob, outcome_from_admission
-from .validation import media_validator, validate_media_request
+from .profiles import EngineProfile, ModelPin, ProfileError, RevisionPin, load_catalog, load_profile, parse_profile
+from .validation import ModelVerifier, media_validator, validate_media_request
 
 __all__ = [
-    "AssetStore", "FakeMediaEngine", "LocalMediaClient", "LocalMediaJob", "media_validator",
-    "outcome_from_admission", "validate_media_request",
+    "AssetStore", "EngineProfile", "FakeMediaEngine", "LocalMediaClient", "LocalMediaJob", "ModelPin",
+    "ModelVerifier", "ProfileError", "RevisionPin", "load_catalog", "load_profile", "media_validator",
+    "outcome_from_admission", "parse_profile", "validate_media_request",
 ]
