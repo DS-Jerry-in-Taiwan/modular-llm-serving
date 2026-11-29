@@ -10,7 +10,12 @@
   the profile's launch flags from ``install_dir`` in its own process group, and
   polls ``GET /system_stats`` until ready or the start deadline passes.  Any
   failure kills the process and raises ``MediaError(engine_start_failed)``.
-* **run** builds the node graph from the profile's named graph template,
+* **run** picks the graph template serving the request's kind (the
+  profile's per-kind ``graph_templates`` override, else ``graph_template``),
+  uploads the request's input assets (first/last image, guide clip) from the
+  asset store into ComfyUI's input folder (``POST /upload/image``, multipart,
+  ``type=input``, ``overwrite=true``) under deterministic names derived from
+  each asset's SHA-256, builds the node graph referencing those names,
   submits it (``POST /prompt``), polls ``GET /history/<id>`` at a bounded
   interval until a deadline, downloads the output with ``GET /view`` and
   stores it in the asset store as ``video/mp4``.  Cancellation calls
@@ -47,13 +52,13 @@ import urllib.request
 import uuid
 
 from inference_lab.media_contract import (
-    CANCELLED, DEADLINE_EXCEEDED, ENGINE_ERROR, ENGINE_START_FAILED, OUT_OF_MEMORY, UNSUPPORTED_PARAMETERS,
-    MediaError, MediaGenerationRequest, MediaGenerationResult,
+    ASSET_NOT_FOUND, CANCELLED, DEADLINE_EXCEEDED, ENGINE_ERROR, ENGINE_START_FAILED, INVALID_REQUEST,
+    OUT_OF_MEMORY, UNSUPPORTED_PARAMETERS, AssetRef, MediaError, MediaGenerationRequest, MediaGenerationResult,
 )
 from inference_lab.v2_contracts.schema import EvidenceManifest, RunIdentity
 
 from .assets import AssetStore
-from .graphs import GraphParams, build_graph, get_template
+from .graphs import GraphParams, GraphTemplate, build_graph, get_template
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 #: Consecutive failed history polls tolerated before the engine is declared broken.
@@ -61,6 +66,27 @@ MAX_POLL_FAILURES = 5
 MAX_ERROR_DETAIL = 2000
 _OOM_TYPES = ("OutOfMemoryError", "OutOfMemory")
 _OOM_TEXT = ("out of memory", "outofmemory", "cuda error: out of memory", "allocation on device")
+#: File extension of an uploaded input asset, by media type.
+UPLOAD_EXTENSIONS = {"image/png": "png", "image/jpeg": "jpg", "video/mp4": "mp4"}
+UPLOAD_PREFIX = "inference-lab-"
+
+
+def upload_name(ref: AssetRef) -> str:
+    """Deterministic ComfyUI input file name for an asset: ``inference-lab-<sha256>.<ext>``."""
+    return f"{UPLOAD_PREFIX}{ref.sha256}.{UPLOAD_EXTENSIONS[ref.media_type]}"
+
+
+def multipart_body(fields: Mapping[str, str], file_field: str, filename: str, data: bytes,
+                   content_type: str) -> tuple[bytes, str]:
+    """Encode a ``multipart/form-data`` body; returns ``(body, content_type_header)``."""
+    boundary = uuid.uuid4().hex
+    parts = []
+    for name, value in fields.items():
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode())
+    parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{file_field}"; '
+                 f'filename="{filename}"\r\nContent-Type: {content_type}\r\n\r\n'.encode() + data + b"\r\n")
+    parts.append(f"--{boundary}--\r\n".encode())
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
 
 
 class Process(Protocol):
@@ -140,8 +166,10 @@ class UrllibHttp:
         self.base_url = base_url.rstrip("/")
 
     def request(self, method: str, path: str, body: bytes | None = None, *, timeout: float,
-                max_bytes: int | None = None) -> tuple[int, bytes]:
-        headers = {"Content-Type": "application/json"} if body is not None else {}
+                max_bytes: int | None = None, headers: Mapping[str, str] | None = None) -> tuple[int, bytes]:
+        if headers is None:
+            headers = {"Content-Type": "application/json"} if body is not None else {}
+        headers = dict(headers)
         req = urllib.request.Request(self.base_url + path, data=body, method=method, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as response:
@@ -187,6 +215,8 @@ class _RunState:
     finished_at: float | None = None
     output_file: dict[str, str] | None = None
     output_asset_id: str | None = None
+    template_name: str | None = None
+    uploads: list[dict[str, str]] | None = None
     error_detail: str | None = None
     vram_total: int | None = None
     vram_min_free: int | None = None
@@ -245,7 +275,13 @@ class ComfyUIEngine:
                             else _positive("run_timeout_seconds", run_timeout_seconds))
         self.http_timeout = _positive("http_timeout_seconds", http_timeout_seconds)
         self.check_port_free = check_port_free
+        #: The profile's default template; ``templates`` maps each served kind to its template.
         self.template = get_template(profile.graph_template)
+        self.templates: dict[str, GraphTemplate] = {}
+        for kind in sorted(profile.supported_kinds):
+            template = get_template(profile.template_for(kind))
+            if kind in template.kinds:
+                self.templates[kind] = template
         self.client_id = uuid.uuid4().hex
         self._lock = threading.RLock()
         self._process: Process | None = None
@@ -350,7 +386,8 @@ class ComfyUIEngine:
 
     def _check_profile(self) -> None:
         try:
-            self.template.check_roles({m.role for m in self.profile.models})
+            for template in {t.name: t for t in (self.template, *self.templates.values())}.values():
+                template.check_roles({m.role for m in self.profile.models})
         except ValueError as exc:
             raise MediaError(ENGINE_START_FAILED, f"profile does not fit its graph template: {exc}") from exc
         if not (self.install_dir / "main.py").is_file() and self.launcher is popen_launcher:
@@ -438,9 +475,11 @@ class ComfyUIEngine:
     def _run(self, request: MediaGenerationRequest, cancel_event: threading.Event, state: _RunState,
              began: float) -> MediaGenerationResult:
         rid = request.request_id
-        if request.kind not in self.template.kinds:
-            raise MediaError(UNSUPPORTED_PARAMETERS, f"graph template {self.template.name} does not serve "
-                             f"kind {request.kind}", request_id=rid)
+        template = self.templates.get(request.kind)
+        if template is None:
+            raise MediaError(UNSUPPORTED_PARAMETERS, f"profile {self.profile.config_id} has no graph template "
+                             f"serving kind {request.kind}", request_id=rid)
+        state.template_name = template.name
         if cancel_event.is_set():
             raise MediaError(CANCELLED, "media job was cancelled", request_id=rid)
         with self._lock:
@@ -456,20 +495,25 @@ class ComfyUIEngine:
             limit = min(limit, self.run_timeout)
         deadline = began + limit
 
+        names = self._upload_inputs(request, cancel_event, deadline, state)
         fps = self.profile.defaults.fps
+        guide = request.guide
         params = GraphParams(
             prompt=request.prompt, width=request.width, height=request.height, frames=request.frames,
             seed=request.seed, steps=self.profile.effective_steps(request.steps), fps=fps,
             with_audio=request.with_audio and self.profile.limits.supports_audio,
             filename_prefix=f"inference-lab/{self.profile.config_id}/{rid}",
+            first_image=names.get("first_image"), last_image=names.get("last_image"),
+            guide_video=names.get("guide"), guide_at_frame=guide.at_frame if guide is not None else 0,
+            guide_frames=self.profile.defaults.guide_frames if guide is not None else None,
         )
-        graph = build_graph(self.template.name, self.model_names(), params)
+        graph = build_graph(template.name, self.model_names(), params)
         state.graph_sha256 = hashlib.sha256(canonical_json(graph)).hexdigest()
 
         state.prompt_id = self._submit(graph, rid, state)
         state.submitted_at = self.wall_clock()
         entry = self._poll(state.prompt_id, rid, cancel_event, deadline, state)
-        state.output_file = self._output_file(entry, rid)
+        state.output_file = self._output_file(entry, rid, template)
         data = self._download(state.output_file, rid, deadline)
         try:
             output = self.assets.put(data, "video/mp4")
@@ -482,6 +526,59 @@ class ComfyUIEngine:
             width=request.width, height=request.height, frames=request.frames, fps=fps,
             duration_seconds=round(request.frames / fps, 6), seed=request.seed, evidence_sha256="0" * 64,
         )
+
+    def _upload_inputs(self, request: MediaGenerationRequest, cancel_event: threading.Event, deadline: float,
+                       state: _RunState) -> dict[str, str]:
+        """Upload each input asset into ComfyUI's input folder; returns ``{role: uploaded name}``."""
+        rid = request.request_id
+        inputs = [("first_image", request.first_image), ("last_image", request.last_image),
+                  ("guide", request.guide.asset if request.guide is not None else None)]
+        names: dict[str, str] = {}
+        state.uploads = []
+        for role, ref in inputs:
+            if ref is None:
+                continue
+            if cancel_event.is_set():
+                raise MediaError(CANCELLED, "media job was cancelled", request_id=rid)
+            if self.clock() >= deadline:
+                raise MediaError(DEADLINE_EXCEEDED, "media job deadline exceeded", request_id=rid)
+            stored = self.assets.ref(ref.asset_id)
+            if stored is None:
+                raise MediaError(ASSET_NOT_FOUND, f"input asset {ref.asset_id} is not in the store", request_id=rid)
+            if stored.media_type != ref.media_type:
+                raise MediaError(INVALID_REQUEST, f"input asset {ref.asset_id} is stored as {stored.media_type}, "
+                                 f"not {ref.media_type}", request_id=rid)
+            try:
+                data = self.assets.fetch(ref.asset_id)
+            except MediaError as exc:
+                raise MediaError(exc.code, exc.envelope.message, request_id=rid) from exc
+            name = self._upload(upload_name(ref), data, ref.media_type, rid, deadline, state)
+            names[role] = name
+            state.uploads.append({"role": role, "asset_id": ref.asset_id, "media_type": ref.media_type,
+                                  "uploaded_name": name})
+        return names
+
+    def _upload(self, name: str, data: bytes, media_type: str, rid: str, deadline: float,
+                state: _RunState) -> str:
+        body, content_type = multipart_body({"type": "input", "overwrite": "true"}, "image", name, data, media_type)
+        timeout = max(0.05, min(self.http_timeout * 6, deadline - self.clock()))
+        try:
+            status, raw = self.http.request("POST", "/upload/image", body, timeout=timeout,
+                                            headers={"Content-Type": content_type})
+        except Exception as exc:
+            state.error_detail = _bounded(f"upload failed: {type(exc).__name__}: {exc}")
+            raise MediaError(ENGINE_ERROR, "input asset could not be uploaded to the engine", request_id=rid) from exc
+        try:
+            reply = json.loads(raw)
+        except ValueError:
+            reply = None
+        uploaded = reply.get("name") if isinstance(reply, dict) else None
+        subfolder = reply.get("subfolder", "") if isinstance(reply, dict) else None
+        if status != 200 or uploaded != name or subfolder:
+            # ComfyUI keeps the name with overwrite=true; anything else means the graph would load another file.
+            state.error_detail = _bounded(f"upload HTTP {status}: {raw[:MAX_ERROR_DETAIL].decode('utf-8', 'replace')}")
+            raise MediaError(ENGINE_ERROR, "input asset could not be uploaded to the engine", request_id=rid)
+        return name
 
     def model_names(self) -> dict[str, str]:
         return {m.role: comfy_model_name(m.path) for m in self.profile.models}
@@ -562,9 +659,9 @@ class ComfyUIEngine:
         where = f" in {node[:80]}" if node else ""
         raise MediaError(ENGINE_ERROR, f"media engine failed{where} ({short_type})", request_id=rid)
 
-    def _output_file(self, entry: Mapping[str, Any], rid: str) -> dict[str, str]:
+    def _output_file(self, entry: Mapping[str, Any], rid: str, template: GraphTemplate) -> dict[str, str]:
         outputs = entry.get("outputs") or {}
-        nodes = [self.template.output_node] + sorted(k for k in outputs if k != self.template.output_node)
+        nodes = [template.output_node] + sorted(k for k in outputs if k != template.output_node)
         for node in nodes:
             node_out = outputs.get(node) or {}
             for key in ("videos", "images", "gifs"):
@@ -637,11 +734,12 @@ class ComfyUIEngine:
             "models": [{"role": m.role, "path": m.path, "repository": m.repository, "revision": m.revision,
                         "size_bytes": m.size_bytes, "sha256": m.sha256} for m in profile.models],
             "launch_flags": list(profile.launch_flags),
-            "graph_template": self.template.name,
+            "graph_template": state.template_name or self.template.name,
             "graph_sha256": state.graph_sha256,
             "request": request.to_dict(),
             "effective_steps": profile.effective_steps(request.steps),
             "input_asset_ids": [ref.asset_id for ref in request.input_assets],
+            "input_uploads": list(state.uploads or []),
             "prompt_id": state.prompt_id,
             "engine_restarted": state.restarted,
             "timings": {"started_at": state.started_at, "submitted_at": state.submitted_at,

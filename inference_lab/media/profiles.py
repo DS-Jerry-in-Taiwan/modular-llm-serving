@@ -3,7 +3,8 @@
 A profile names everything a ``config_id`` means: the engine kind and its
 pinned source revisions (for ComfyUI also its custom nodes), the model files
 by repository, revision, size and SHA-256, the engine launch flags, the
-internal graph template, defaults and the limits admission enforces.
+internal graph template (optionally overridden per kind by
+``graph_templates``), defaults and the limits admission enforces.
 
 Like ``inference_lab.config`` the loader fails closed: a missing or malformed
 pin, an unknown key or an out-of-range limit raises :class:`ProfileError`.
@@ -147,12 +148,17 @@ class ModelPin:
 class ProfileDefaults:
     steps: int
     fps: int
+    #: ``extend``: how many frames from the end of the guide clip are anchored (``None`` = the whole clip).
+    guide_frames: int | None = None
 
     @classmethod
     def from_dict(cls, data: Any) -> "ProfileDefaults":
-        data = _object(data, "defaults", {"steps", "fps"})
+        data = _object(data, "defaults", {"steps", "fps"}, {"guide_frames"})
+        guide_frames = data.get("guide_frames")
+        if guide_frames is not None:
+            guide_frames = _int(guide_frames, "defaults.guide_frames", 1, MAX_FRAMES)
         return cls(_int(data["steps"], "defaults.steps", MIN_STEPS, MAX_STEPS),
-                   _int(data["fps"], "defaults.fps", 1, 120))
+                   _int(data["fps"], "defaults.fps", 1, 120), guide_frames)
 
 
 @dataclass(frozen=True)
@@ -261,14 +267,20 @@ class EngineProfile:
     license: str | None = None
     description: str | None = None
     schema_version: int = SCHEMA_VERSION
+    #: Per-kind graph template overrides as sorted ``(kind, template)`` pairs.
+    graph_templates: tuple[tuple[str, str], ...] = ()
 
     def effective_steps(self, steps: int | None) -> int:
         return self.defaults.steps if steps is None else steps
 
+    def template_for(self, kind: str) -> str | None:
+        """The graph template serving ``kind``: its per-kind override, else ``graph_template``."""
+        return dict(self.graph_templates).get(kind, self.graph_template)
+
 
 _PROFILE_REQUIRED = {"schema_version", "config_id", "engine_kind", "engine", "custom_nodes", "models",
                      "launch_flags", "graph_template", "supported_kinds", "defaults", "limits"}
-_PROFILE_OPTIONAL = {"license", "description"}
+_PROFILE_OPTIONAL = {"license", "description", "graph_templates"}
 
 
 def parse_profile(data: Any) -> EngineProfile:
@@ -307,6 +319,13 @@ def parse_profile(data: Any) -> EngineProfile:
              and set(kinds) <= MEDIA_KINDS and len(set(kinds)) == len(kinds),
              f"supported_kinds must be a non-empty list of distinct {', '.join(sorted(MEDIA_KINDS))}")
 
+    overrides = data.get("graph_templates", {})
+    _require(isinstance(overrides, dict), "graph_templates must map a kind to a graph template")
+    _require(kind == "comfyui" or not overrides, "only comfyui profiles take graph_templates")
+    for k in overrides:
+        _require(k in set(kinds), f"graph_templates.{k} is not one of supported_kinds")
+    per_kind = tuple(sorted((k, _ident(v, f"graph_templates.{k}")) for k, v in overrides.items()))
+
     limits = ProfileLimits.from_dict(data["limits"])
     defaults = ProfileDefaults.from_dict(data["defaults"])
     _require(limits.steps_problem(defaults.steps) is None, "defaults.steps is outside limits")
@@ -316,6 +335,7 @@ def parse_profile(data: Any) -> EngineProfile:
         defaults=defaults, limits=limits,
         license=_text(data.get("license"), "license", optional=True),
         description=_text(data.get("description"), "description", optional=True),
+        graph_templates=per_kind,
     )
 
 

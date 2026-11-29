@@ -11,12 +11,17 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
-from .h3 import H3_T2V
+from .h3 import H3_EXTEND, H3_T2V
+from .ltx25 import LTX25_FLF
 
 
 @dataclass(frozen=True)
 class GraphParams:
-    """Everything a template may read from a request, already validated."""
+    """Everything a template may read from a request, already validated.
+
+    Input images and the guide clip are names of files already uploaded into
+    ComfyUI's input folder, never asset IDs or host paths.
+    """
 
     prompt: str
     width: int
@@ -27,6 +32,12 @@ class GraphParams:
     fps: int
     with_audio: bool
     filename_prefix: str
+    first_image: str | None = None
+    last_image: str | None = None
+    guide_video: str | None = None
+    guide_at_frame: int = 0
+    #: Frames taken from the end of the guide clip (profile default); ``None`` uses the whole clip.
+    guide_frames: int | None = None
 
 
 @dataclass(frozen=True)
@@ -49,7 +60,7 @@ class GraphTemplate:
 
 
 TEMPLATES: dict[str, GraphTemplate] = {
-    template.name: template for template in (GraphTemplate(**H3_T2V),)
+    template.name: template for template in (GraphTemplate(**spec) for spec in (H3_T2V, H3_EXTEND, LTX25_FLF))
 }
 
 
