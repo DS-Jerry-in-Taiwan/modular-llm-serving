@@ -23,9 +23,10 @@ import threading
 import time
 from typing import Any, Callable, Deque
 
+from inference_lab.media_contract import MediaGenerationRequest, request_fingerprint
 from inference_lab.v2_contracts import InferenceRequest
 
-from .supervisor import EngineState, ResidentSupervisor
+from .supervisor import TEXT_PROFILE, EngineState, ResidentSupervisor
 
 
 class AdmissionError(RuntimeError):
@@ -82,13 +83,21 @@ class AdmissionResult:
         return self.status.terminal
 
 
+#: Admission-time hook for media: ``validator(request) -> engine profile``.
+#: It raises :class:`AdmissionRejected` (``unknown_config``,
+#: ``unsupported_parameters``, ``asset_not_found``) to keep a request out.
+MediaValidator = Callable[[MediaGenerationRequest], Any]
+Request = InferenceRequest | MediaGenerationRequest
+
+
 @dataclass
 class _Job:
-    request: InferenceRequest
+    request: Request
     run_id: str
     deadline: float | None
     cancel_event: threading.Event
     done: threading.Event
+    profile: Any = TEXT_PROFILE
     status: AdmissionStatus = AdmissionStatus.QUEUED
     value: Any = None
     error: BaseException | None = None
@@ -125,6 +134,15 @@ class JobHandle:
     @property
     def run_id(self) -> str:
         return self._job.run_id
+
+    @property
+    def request(self) -> Request:
+        return self._job.request
+
+    @property
+    def profile(self) -> Any:
+        """Engine profile this job runs on (``TEXT_PROFILE`` for text)."""
+        return self._job.profile
 
     @property
     def idempotency_key(self) -> str | None:
@@ -171,6 +189,15 @@ class AdmissionQueue:
     supervisor or occupy a queue slot.  ``runner`` is called as
     ``runner(engine, request, cancel_event)``; for convenience, two- and
     one-argument runners and engine methods are accepted as well.
+
+    Media requests (:class:`MediaGenerationRequest`) share the FIFO, the one
+    active job and the request-ID/idempotency namespace.  Instead of token
+    admission they pass ``media_validator``, which returns the engine profile
+    the job needs; without a validator every media request is rejected as
+    ``unknown_config``.  Media jobs run through ``media_runner(engine, request,
+    cancel_event)`` or, by default, the engine's ``run`` method.  Before any
+    job runs the worker calls ``supervisor.ensure(job_profile)``; text jobs use
+    ``text_profile``.
     """
 
     def __init__(
@@ -183,6 +210,9 @@ class AdmissionQueue:
         token_counter: Callable[[str], int] = estimate_prompt_tokens,
         cleanup: Cleanup | None = None,
         clock: Callable[[], float] = time.monotonic,
+        media_validator: MediaValidator | None = None,
+        media_runner: Runner | None = None,
+        text_profile: Any = TEXT_PROFILE,
     ) -> None:
         if not isinstance(supervisor, ResidentSupervisor):
             raise TypeError("supervisor must be a ResidentSupervisor")
@@ -194,6 +224,8 @@ class AdmissionQueue:
             raise TypeError("token_counter and runner must be callable")
         if cleanup is not None and not callable(cleanup):
             raise TypeError("cleanup must be callable")
+        if any(hook is not None and not callable(hook) for hook in (media_validator, media_runner)):
+            raise TypeError("media_validator and media_runner must be callable")
 
         self.supervisor = supervisor
         self.context_size = context_size
@@ -202,6 +234,9 @@ class AdmissionQueue:
         self.token_counter = token_counter
         self.cleanup = cleanup
         self.clock = clock
+        self.media_validator = media_validator
+        self.media_runner = media_runner
+        self.text_profile = text_profile
         self._condition = threading.Condition(threading.RLock())
         self._pending: Deque[_Job] = deque()
         self._jobs: dict[str, _Job] = {}
@@ -228,7 +263,7 @@ class AdmissionQueue:
 
     def submit(
         self,
-        request: InferenceRequest,
+        request: Request,
         *,
         deadline: float | None = None,
         timeout: float | None = None,
@@ -243,8 +278,11 @@ class AdmissionQueue:
         conflict and is rejected.
         """
 
-        if not isinstance(request, InferenceRequest):
-            raise TypeError("request must be an InferenceRequest")
+        media = isinstance(request, MediaGenerationRequest)
+        if not media and not isinstance(request, InferenceRequest):
+            raise TypeError("request must be an InferenceRequest or MediaGenerationRequest")
+        if media and prompt_tokens is not None:
+            raise ValueError("prompt_tokens applies to text requests only")
         if deadline is not None and timeout is not None:
             raise ValueError("deadline and timeout are mutually exclusive")
         if timeout is not None:
@@ -271,12 +309,16 @@ class AdmissionQueue:
             if deadline is not None and deadline <= self.clock():
                 raise AdmissionRejected("deadline_exceeded", "request deadline has already expired")
 
-            tokens = self._prompt_tokens(request.prompt, prompt_tokens)
-            if tokens + request.max_new_tokens > self.context_size:
-                raise AdmissionRejected(
-                    "context_budget_exceeded",
-                    f"request needs {tokens + request.max_new_tokens} tokens, context budget is {self.context_size}",
-                )
+            if media:
+                profile = self._media_profile(request)
+            else:
+                profile = self.text_profile
+                tokens = self._prompt_tokens(request.prompt, prompt_tokens)
+                if tokens + request.max_new_tokens > self.context_size:
+                    raise AdmissionRejected(
+                        "context_budget_exceeded",
+                        f"request needs {tokens + request.max_new_tokens} tokens, context budget is {self.context_size}",
+                    )
             # ``max_queue`` counts waiting work.  A zero-depth queue still
             # accepts a first request when the worker can take it directly;
             # once anything is pending or active, it applies backpressure.
@@ -289,6 +331,7 @@ class AdmissionQueue:
                 deadline=deadline,
                 cancel_event=threading.Event(),
                 done=threading.Event(),
+                profile=profile,
             )
             self._pending.append(job)
             self._jobs[request.request_id] = job
@@ -391,9 +434,8 @@ class AdmissionQueue:
                 deadline_timer.daemon = True
                 deadline_timer.start()
             if not job.cancel_event.is_set():
-                self.supervisor.start()
+                engine = self.supervisor.ensure(job.profile)
             if not job.cancel_event.is_set():
-                engine = self.supervisor.require_ready()
                 value = self._invoke_runner(engine, job)
         except BaseException as exc:  # preserve runner failures in the result
             error = exc
@@ -430,6 +472,13 @@ class AdmissionQueue:
             self._finish_locked(job, status)
 
     def _invoke_runner(self, engine: Any, job: _Job) -> Any:
+        if isinstance(job.request, MediaGenerationRequest):
+            if self.media_runner is not None:
+                return self._invoke_compatible(self.media_runner, engine, job.request, job.cancel_event)
+            method = getattr(engine, "run", None)
+            if callable(method):
+                return self._invoke_compatible(method, job.request, job.cancel_event)
+            raise AdmissionError("engine has no media run method")
         if self.runner is not None:
             return self._invoke_compatible(self.runner, engine, job.request, job.cancel_event)
         for name in ("generate", "infer", "complete"):
@@ -476,8 +525,15 @@ class AdmissionQueue:
             raise AdmissionRejected("invalid_token_count", "prompt token count must be a non-negative integer")
         return tokens
 
+    def _media_profile(self, request: MediaGenerationRequest) -> Any:
+        if self.media_validator is None:
+            raise AdmissionRejected("unknown_config", "no media engine profiles are configured")
+        return self.media_validator(request)
+
     @staticmethod
-    def _fingerprint(request: InferenceRequest) -> tuple[Any, ...]:
+    def _fingerprint(request: Request) -> tuple[Any, ...]:
+        if isinstance(request, MediaGenerationRequest):
+            return ("media", request_fingerprint(request))
         return (
             request.prompt,
             request.model_id,
@@ -501,5 +557,6 @@ __all__ = [
     "AdmissionResult",
     "AdmissionStatus",
     "JobHandle",
+    "MediaValidator",
     "estimate_prompt_tokens",
 ]
