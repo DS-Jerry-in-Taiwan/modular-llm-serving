@@ -3,6 +3,15 @@
 The diffusion model is loaded from GGUF through ComfyUI-GGUF's
 ``UnetLoaderGGUF`` (``UNETLoader`` for safetensors); an optional turbo LoRA
 is applied model-only.  Audio is decoded and muxed only when requested.
+
+``h3_extend`` is the same graph plus a continuity anchor: the guide clip
+(an uploaded video holding the last frames of an earlier video) is loaded with
+``LoadVideo``, split by ``GetVideoComponents`` and anchored by
+``MiniMaxH3AddGuide`` at the request's ``at_frame`` -- frames and, when audio
+is requested, the clip's soundtrack.  With a profile ``guide_frames`` default
+the clip is first cut to its last ``guide_frames`` frames (``ImageFromBatch``
+with a negative index) and the audio to the same span (``TrimAudioDuration``);
+``MiniMaxH3AddGuide`` itself crops a clip to 17k+5 frames.
 """
 from __future__ import annotations
 
@@ -53,6 +62,31 @@ def build_h3_t2v(models: Mapping[str, str], params: Any) -> dict[str, Any]:
     return graph
 
 
+def build_h3_extend(models: Mapping[str, str], params: Any) -> dict[str, Any]:
+    if not params.guide_video:
+        raise ValueError("h3_extend needs an uploaded guide clip")
+    graph = build_h3_t2v(models, params)
+    graph["20"] = {"class_type": "LoadVideo", "inputs": {"file": params.guide_video}}
+    graph["21"] = {"class_type": "GetVideoComponents", "inputs": {"video": ["20", 0]}}
+    image, audio = ["21", 0], ["21", 1]
+    if params.guide_frames is not None:
+        graph["23"] = {"class_type": "ImageFromBatch", "inputs": {
+            "image": ["21", 0], "batch_index": -params.guide_frames, "length": params.guide_frames}}
+        image = ["23", 0]
+        if params.with_audio:
+            span = round(params.guide_frames / params.fps, 6)
+            graph["24"] = {"class_type": "TrimAudioDuration", "inputs": {
+                "audio": ["21", 1], "start_index": -span, "duration": span}}
+            audio = ["24", 0]
+    guide: dict[str, Any] = {"positive": ["6", 0], "latent": ["6", 1], "frame_idx": params.guide_at_frame,
+                             "vae": ["3", 0], "image": image}
+    if params.with_audio:
+        guide.update({"audio_vae": ["4", 0], "audio": audio})
+    graph["22"] = {"class_type": "MiniMaxH3AddGuide", "inputs": guide}
+    graph["10"]["inputs"]["conditioning"] = ["22", 0]
+    return graph
+
+
 H3_T2V = dict(
     name="h3_t2v",
     kinds=frozenset({"t2v"}),
@@ -60,4 +94,14 @@ H3_T2V = dict(
     optional_roles=frozenset({"lora"}),
     output_node=OUTPUT_NODE,
     build=build_h3_t2v,
+)
+
+
+H3_EXTEND = dict(
+    name="h3_extend",
+    kinds=frozenset({"extend"}),
+    required_roles=frozenset({"diffusion", "text_encoder", "vae", "audio_vae"}),
+    optional_roles=frozenset({"lora"}),
+    output_node=OUTPUT_NODE,
+    build=build_h3_extend,
 )

@@ -7,7 +7,10 @@ it checks, in order and failing closed:
 2. ``unsupported_parameters`` — kind, size, frame rule, steps or audio
    outside the profile's limits;
 3. ``asset_not_found`` — an input asset is not in the asset store (or no
-   asset check is configured);
+   asset check is configured); with ``asset_ref`` (e.g. ``AssetStore.ref``)
+   an input whose stored media type differs from the type the request
+   declares is ``invalid_request`` (the contract already requires a
+   ``video/mp4`` guide clip and image first/last frames);
 4. ``model_unavailable`` — a pinned model file is missing under the models
    root, has the wrong size or the wrong SHA-256 (or no models root is
    configured).
@@ -24,7 +27,8 @@ import threading
 from typing import Any, Callable, Mapping
 
 from inference_lab.media_contract import (
-    ASSET_NOT_FOUND, MODEL_UNAVAILABLE, UNKNOWN_CONFIG, UNSUPPORTED_PARAMETERS, MediaGenerationRequest,
+    ASSET_NOT_FOUND, INVALID_REQUEST, MODEL_UNAVAILABLE, UNKNOWN_CONFIG, UNSUPPORTED_PARAMETERS, AssetRef,
+    MediaGenerationRequest,
 )
 
 from ..artifacts import sha256_file
@@ -32,6 +36,7 @@ from ..serving.admission import AdmissionRejected, MediaValidator
 from .profiles import EngineProfile, ModelPin
 
 AssetExists = Callable[[str], bool]
+AssetLookup = Callable[[str], "AssetRef | None"]
 
 
 class ModelVerifier:
@@ -90,19 +95,32 @@ def _check_parameters(request: MediaGenerationRequest, profile: EngineProfile) -
     problems.append(limits.steps_problem(profile.effective_steps(request.steps)))
     if request.with_audio and not limits.supports_audio:
         problems.append(f"{profile.config_id} does not generate audio")
+    guide = request.guide
+    if guide is not None:
+        span = profile.defaults.guide_frames or 1
+        if guide.at_frame + span > request.frames:
+            problems.append(f"a {span} frame guide at frame {guide.at_frame} does not fit in {request.frames} frames")
     problems = [p for p in problems if p]
     if problems:
         raise AdmissionRejected(UNSUPPORTED_PARAMETERS, "; ".join(problems))
 
 
-def _check_assets(request: MediaGenerationRequest, asset_exists: AssetExists | None) -> None:
+def _check_assets(request: MediaGenerationRequest, asset_exists: AssetExists | None,
+                  asset_ref: AssetLookup | None = None) -> None:
     refs = request.input_assets
     if not refs:
         return
-    if asset_exists is None:
+    if asset_exists is None and asset_ref is None:
         raise AdmissionRejected(ASSET_NOT_FOUND, "no asset store is configured for input assets")
     for ref in refs:
-        if not asset_exists(ref.asset_id):
+        if asset_ref is not None:
+            stored = asset_ref(ref.asset_id)
+            if stored is None:
+                raise AdmissionRejected(ASSET_NOT_FOUND, f"input asset {ref.asset_id} is not in the store")
+            if stored.media_type != ref.media_type:
+                raise AdmissionRejected(INVALID_REQUEST, f"input asset {ref.asset_id} is stored as "
+                                        f"{stored.media_type}, not {ref.media_type}")
+        elif not asset_exists(ref.asset_id):
             raise AdmissionRejected(ASSET_NOT_FOUND, f"input asset {ref.asset_id} is not in the store")
 
 
@@ -112,6 +130,7 @@ def validate_media_request(
     *,
     models: ModelVerifier | None = None,
     asset_exists: AssetExists | None = None,
+    asset_ref: AssetLookup | None = None,
 ) -> Any:
     """Return the engine profile for ``request`` or raise :class:`AdmissionRejected`.
 
@@ -124,7 +143,7 @@ def validate_media_request(
     if not isinstance(profile, EngineProfile):
         return profile
     _check_parameters(request, profile)
-    _check_assets(request, asset_exists)
+    _check_assets(request, asset_exists, asset_ref)
     if profile.models:
         if models is None:
             raise AdmissionRejected(MODEL_UNAVAILABLE, "no models root is configured")
@@ -138,11 +157,13 @@ def media_validator(
     models_root: str | os.PathLike[str] | None = None,
     models: ModelVerifier | None = None,
     asset_exists: AssetExists | None = None,
+    asset_ref: AssetLookup | None = None,
 ) -> MediaValidator:
     """Bind a profile catalog into the queue's ``media_validator`` hook.
 
     Pass ``models_root`` (or a shared ``ModelVerifier``) to check pinned model
-    files, and ``asset_exists`` (e.g. ``AssetStore.exists``) to check inputs.
+    files, and ``asset_exists`` (e.g. ``AssetStore.exists``) or, to also check
+    each input's stored media type, ``asset_ref`` (e.g. ``AssetStore.ref``).
     """
     if models is not None and models_root is not None:
         raise ValueError("pass models_root or models, not both")
@@ -150,6 +171,7 @@ def media_validator(
     verifier = models if models is not None else (ModelVerifier(models_root) if models_root is not None else None)
 
     def validate(request: MediaGenerationRequest) -> Any:
-        return validate_media_request(request, catalog, models=verifier, asset_exists=asset_exists)
+        return validate_media_request(request, catalog, models=verifier, asset_exists=asset_exists,
+                                      asset_ref=asset_ref)
 
     return validate

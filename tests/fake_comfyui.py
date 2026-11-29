@@ -1,7 +1,10 @@
 """Scriptable fake ComfyUI HTTP server for engine-adapter tests (no GPU, stdlib only).
 
 Implements ``GET /system_stats``, ``POST /prompt``, ``GET /history/<id>``,
-``GET /view`` and ``POST /interrupt``.  Behaviour is scripted per prompt via
+``GET /view``, ``POST /interrupt`` and ``POST /upload/image`` (multipart, like
+ComfyUI: field ``image`` is the file, ``type``/``subfolder``/``overwrite`` are
+form fields; every upload is recorded in ``FakeComfyUI.uploads`` and kept in
+``FakeComfyUI.inputs`` by name).  ``upload_status`` makes uploads fail.  Behaviour is scripted per prompt via
 ``FakeComfyUI.behaviours`` (a list consumed in submit order; the last entry
 repeats): ``"complete"``, ``"oom"``, ``"error"`` or ``"hang"`` (runs until
 ``/interrupt``).  ``ready_after`` makes ``/system_stats`` answer 503 that many
@@ -15,6 +18,8 @@ can stand in for ComfyUI's ``main.py``.
 """
 from __future__ import annotations
 
+from email.parser import BytesParser
+from email.policy import HTTP
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import socket
@@ -32,13 +37,29 @@ def free_port() -> int:
         return sock.getsockname()[1]
 
 
+def parse_multipart(content_type: str, body: bytes) -> dict[str, dict]:
+    """``{field: {"filename", "content_type", "data"}}`` of a ``multipart/form-data`` body."""
+    message = BytesParser(policy=HTTP).parsebytes(b"Content-Type: " + content_type.encode() + b"\r\n\r\n" + body)
+    fields = {}
+    for part in message.iter_parts():
+        fields[part.get_param("name", header="content-disposition")] = {
+            "filename": part.get_filename(), "content_type": part.get_content_type(),
+            "data": part.get_payload(decode=True)}
+    return fields
+
+
+def save_node(graph: dict) -> str:
+    """ID of the graph's SaveVideo node (where the fake reports its output)."""
+    return next((key for key, node in graph.items() if node.get("class_type") == "SaveVideo"), "15")
+
+
 def video_bytes(prompt_id: str) -> bytes:
     return b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + prompt_id.encode()
 
 
 class FakeComfyUI:
     def __init__(self, *, behaviours=("complete",), ready_after: int | None = 0, polls_to_finish: int = 1,
-                 port: int | None = None):
+                 port: int | None = None, upload_status: int = 200):
         self.behaviours = list(behaviours)
         self.ready_after = ready_after
         self.polls_to_finish = polls_to_finish
@@ -48,6 +69,10 @@ class FakeComfyUI:
         self.interrupts = 0
         self.stats_calls = 0
         self.views: list[dict] = []
+        self.upload_status = upload_status
+        #: POST /upload/image calls, in order: {"name", "type", "subfolder", "overwrite", "content_type", "data"}.
+        self.uploads: list[dict] = []
+        self.inputs: dict[str, bytes] = {}  # ComfyUI's input folder: name -> bytes
         self.launches: list[list[str]] = []
         self.jobs: dict[str, dict] = {}     # prompt_id -> {"behaviour", "polls", "interrupted"}
         self._server: ThreadingHTTPServer | None = None
@@ -112,9 +137,27 @@ class FakeComfyUI:
                 self.prompts.append(data)
                 behaviour = self.behaviours[min(index, len(self.behaviours) - 1)]
                 prompt_id = str(uuid.uuid4())
-                prefix = data["prompt"].get("15", {}).get("inputs", {}).get("filename_prefix", "video/x")
-                self.jobs[prompt_id] = {"behaviour": behaviour, "polls": 0, "interrupted": False, "prefix": prefix}
+                node = save_node(data["prompt"])
+                prefix = data["prompt"].get(node, {}).get("inputs", {}).get("filename_prefix", "video/x")
+                self.jobs[prompt_id] = {"behaviour": behaviour, "polls": 0, "interrupted": False, "prefix": prefix,
+                                        "node": node}
             return self.reply(handler, 200, {"prompt_id": prompt_id, "number": index, "node_errors": {}})
+        if method == "POST" and url.path == "/upload/image":
+            fields = parse_multipart(handler.headers.get("Content-Type", ""), body)
+            image = fields.get("image")
+            if image is None or not image["filename"]:
+                return self.reply(handler, 400, {"error": "no image"})
+            text = {k: v["data"].decode() for k, v in fields.items() if k != "image"}
+            record = {"name": image["filename"], "type": text.get("type", "input"),
+                      "subfolder": text.get("subfolder", ""), "overwrite": text.get("overwrite"),
+                      "content_type": image["content_type"], "data": image["data"]}
+            with self.lock:
+                self.uploads.append(record)
+                if self.upload_status != 200:
+                    return self.reply(handler, self.upload_status, {"error": "upload refused"})
+                self.inputs[record["name"]] = record["data"]
+            return self.reply(handler, 200, {"name": record["name"], "subfolder": record["subfolder"],
+                                             "type": record["type"]})
         if method == "POST" and url.path == "/interrupt":
             with self.lock:
                 self.interrupts += 1
@@ -164,7 +207,7 @@ class FakeComfyUI:
             return {"outputs": {}, "status": {"status_str": "error", "completed": False,
                                               "messages": [["execution_start", {}], ["execution_error", detail]]}}
         subfolder, _, _ = job["prefix"].rpartition("/")
-        return {"outputs": {"15": {"images": [{"filename": f"{prompt_id}_00001_.mp4", "subfolder": subfolder,
+        return {"outputs": {job["node"]: {"images": [{"filename": f"{prompt_id}_00001_.mp4", "subfolder": subfolder,
                                                "type": "output"}], "animated": [True]}},
                 "status": {"status_str": "success", "completed": True, "messages": []}}
 
