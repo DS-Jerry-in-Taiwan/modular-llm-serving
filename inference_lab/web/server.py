@@ -10,9 +10,14 @@ from pathlib import Path
 import re
 import signal
 import threading
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from ..config import load_config
+from ..media_contract import (
+    CONTRACT_VERSION as MEDIA_CONTRACT_VERSION, INVALID_REQUEST, MODEL_UNAVAILABLE, ErrorEnvelope, JobStatus,
+    MediaError, MediaGenerationRequest,
+)
+from ..media_contract.http_client import JOB_NOT_FOUND, MEDIA_PREFIX
 from .jobs import DemoManager, ResidentDemoManager
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -100,11 +105,34 @@ def loopback_authority(value):
     return match.group(1).lower(), port
 
 
+#: Request-size cap for raw asset uploads; the asset store applies its own limits.
+MEDIA_UPLOAD_MAX_BYTES = 64 * 1024 * 1024
+MEDIA_JSON_MAX_BYTES = 65536
+#: HTTP status per media error code; anything unlisted is a 500.
+MEDIA_HTTP_STATUS = {
+    "invalid_request": 400, "unknown_config": 422, "unsupported_parameters": 422, "asset_not_found": 404,
+    JOB_NOT_FOUND: 404, "not_found": 404, "idempotency_conflict": 409, "queue_full": 429,
+    "payload_too_large": 413, "unsupported_media_type": 415, "admission_closed": 503,
+    "model_unavailable": 503,
+}
+
+
+def media_job_view(job):
+    """Public JSON for a media job: status plus the result or error envelope once terminal."""
+    status = job.status()
+    view = {"request_id": job.request_id, "status": status.value, "contract_version": MEDIA_CONTRACT_VERSION,
+            "result": None, "error": None}
+    if JobStatus(status).terminal:
+        outcome = job.wait(0)
+        view["error" if isinstance(outcome, ErrorEnvelope) else "result"] = outcome.to_dict()
+    return view
+
+
 class DemoHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
 
 
-def handler_for(manager, static_root=None):
+def handler_for(manager, static_root=None, media_client=None):
     static_root = Path(static_root or Path(__file__).resolve().parent / "static").resolve()
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.0"
@@ -135,16 +163,101 @@ def handler_for(manager, static_root=None):
             authority = loopback_authority(origins[0][len("http://"):])
             return authority is not None and authority == loopback_authority(self.headers.get("Host"))
 
+        def send_media_error(self, code, message=None, request_id=None):
+            envelope = ErrorEnvelope.for_code(code, message, request_id)
+            return self.send_data(MEDIA_HTTP_STATUS.get(code, 500), envelope.to_dict())
+
+        def read_body(self, limit):
+            """Return the request body, or ``None`` after sending an error envelope."""
+            if self.headers.get("Transfer-Encoding"):
+                self.send_media_error("payload_too_large", "chunked bodies are not accepted; send Content-Length")
+                return None
+            try:
+                length = int(self.headers.get("Content-Length", "-1"))
+            except ValueError:
+                length = -1
+            if not 0 <= length <= limit:
+                self.send_media_error("payload_too_large", f"request body must be 0..{limit} bytes with Content-Length")
+                return None
+            self.connection.settimeout(30)
+            chunks, remaining = [], length
+            try:
+                while remaining:
+                    chunk = self.rfile.read(min(remaining, 1 << 20))
+                    if not chunk:
+                        raise OSError("short body")
+                    chunks.append(chunk)
+                    remaining -= len(chunk)
+            except OSError:
+                self.send_media_error(INVALID_REQUEST, "request body was incomplete")
+                return None
+            return b"".join(chunks)
+
+        def media_route(self, method, path):
+            """Serve ``/api/v2/media/...``; every failure is a media ErrorEnvelope."""
+            if media_client is None:
+                return self.send_media_error(MODEL_UNAVAILABLE, "media serving is not configured on this server")
+            parts = [unquote(part) for part in path[len(MEDIA_PREFIX):].strip("/").split("/")]
+            try:
+                if method == "GET" and len(parts) == 2 and parts[0] == "assets":
+                    return self.send_data(200, media_client.fetch_asset(parts[1]), "application/octet-stream")
+                if method == "GET" and len(parts) == 2 and parts[0] == "jobs":
+                    job = media_client.get(parts[1])
+                    if job is None:
+                        return self.send_media_error(JOB_NOT_FOUND, "media job not found")
+                    return self.send_data(200, media_job_view(job))
+                if method == "POST" and parts == ["assets"]:
+                    body = self.read_body(MEDIA_UPLOAD_MAX_BYTES)
+                    if body is None:
+                        return None
+                    ref = media_client.put_asset(body, self.headers.get_content_type())
+                    return self.send_data(201, ref.to_dict())
+                if method == "POST" and parts[0] == "jobs" and len(parts) in (1, 3) and parts[-1] != "":
+                    if self.headers.get_content_type() != "application/json":
+                        return self.send_media_error("unsupported_media_type", "JSON request required")
+                    body = self.read_body(MEDIA_JSON_MAX_BYTES)
+                    if body is None:
+                        return None
+                    try:
+                        payload = json.loads(body)
+                    except ValueError:
+                        return self.send_media_error(INVALID_REQUEST, "invalid JSON body")
+                    if len(parts) == 1:
+                        job = media_client.submit(MediaGenerationRequest.from_dict(payload))
+                        return self.send_data(202, {"request_id": job.request_id, "status": job.status().value,
+                                                    "contract_version": MEDIA_CONTRACT_VERSION})
+                    if parts[2] == "cancel":
+                        if payload != {}:
+                            return self.send_media_error(INVALID_REQUEST, "cancellation expects an empty JSON object")
+                        job = media_client.get(parts[1])
+                        if job is None:
+                            return self.send_media_error(JOB_NOT_FOUND, "media job not found")
+                        cancelled = job.cancel()
+                        return self.send_data(202, {"request_id": job.request_id, "status": job.status().value,
+                                                    "cancelled": cancelled,
+                                                    "contract_version": MEDIA_CONTRACT_VERSION})
+            except MediaError as exc:
+                envelope = exc.envelope
+                return self.send_data(MEDIA_HTTP_STATUS.get(envelope.code, 500), envelope.to_dict())
+            return self.send_media_error("not_found", "unknown media route")
+
         def do_GET(self):
             if not self.valid_host():
                 return self.send_data(403, {"error": "Loopback Host required."})
             path = urlsplit(self.path).path
+            if path == MEDIA_PREFIX or path.startswith(MEDIA_PREFIX + "/"):
+                return self.media_route("GET", path)
             if path == "/api/info":
                 return self.send_data(200, manager.info())
             if path == "/api/v2/info":
                 if getattr(manager, "mode", "cold") != "resident":
                     return self.send_data(404, {"error": "Resident API is not enabled."})
-                return self.send_data(200, manager.info())
+                info = manager.info()
+                if isinstance(info, dict):
+                    info = {**info, "media": {"supported": media_client is not None,
+                                              "contract_version": MEDIA_CONTRACT_VERSION,
+                                              "routes": MEDIA_PREFIX}}
+                return self.send_data(200, info)
             if path == "/api/reference":
                 return self.send_data(200, reference_info())
             if path == "/api/history":
@@ -178,6 +291,9 @@ def handler_for(manager, static_root=None):
         def do_POST(self):
             if not self.valid_host() or not self.valid_origin():
                 return self.send_data(403, {"error": "Same-origin requests required."})
+            media_path = urlsplit(self.path).path
+            if media_path == MEDIA_PREFIX or media_path.startswith(MEDIA_PREFIX + "/"):
+                return self.media_route("POST", media_path)
             if self.headers.get_content_type() != "application/json" or self.headers.get("Transfer-Encoding"):
                 return self.send_data(415, {"error": "JSON request required."})
             try:

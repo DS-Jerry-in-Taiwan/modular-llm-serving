@@ -11,6 +11,7 @@ from .errors import (
     RETRYABLE, UNKNOWN_CONFIG, UNSUPPORTED_PARAMETERS, WAIT_TIMEOUT, ErrorEnvelope, InvalidMediaRequest,
     MediaError,
 )
+from .http_client import HttpMediaClient, HttpMediaJob
 from .fake import FakeMediaClient, FakeMediaJob, fake_mp4_bytes, fake_result, request_fingerprint
 from .schema import (
     ASSET_ID_PATTERN, MEDIA_KINDS, MEDIA_TYPES, RESERVED_MEDIA_KINDS, AssetRef, GuideClip, MediaGenerationRequest,
@@ -27,5 +28,6 @@ __all__ = [
     "INVALID_REQUEST", "UNKNOWN_CONFIG", "UNSUPPORTED_PARAMETERS", "ASSET_NOT_FOUND", "QUEUE_FULL",
     "IDEMPOTENCY_CONFLICT", "MODEL_UNAVAILABLE", "ENGINE_START_FAILED", "OUT_OF_MEMORY", "ENGINE_ERROR",
     "CANCELLED", "DEADLINE_EXCEEDED", "WAIT_TIMEOUT", "ADMISSION_CLOSED",
+    "HttpMediaClient", "HttpMediaJob",
     "FakeMediaClient", "FakeMediaJob", "fake_mp4_bytes", "fake_result", "request_fingerprint",
 ]
