@@ -47,6 +47,7 @@ class MediaModeConfig:
     models_root: Path | None = None          # default: <comfyui_dir>/models
     profile_dir: Path = DEFAULT_PROFILE_DIR
     asset_root: Path | None = None           # default: default_asset_root()
+    asset_max_total_bytes: int | None = None  # asset store size cap; None = no cap (LRU eviction off)
     evidence_dir: Path | None = None         # default: next to the asset store
     digest_cache: Path | None = None         # default: <asset_root parent>/model-digests.json
     start_timeout_seconds: float = 300.0
@@ -65,6 +66,7 @@ class MediaModeConfig:
                          else comfyui_dir / "models"),
             profile_dir=Path(self.profile_dir),
             asset_root=asset_root,
+            asset_max_total_bytes=self.asset_max_total_bytes,
             evidence_dir=Path(self.evidence_dir).expanduser() if self.evidence_dir is not None else None,
             digest_cache=(Path(self.digest_cache).expanduser() if self.digest_cache is not None
                           else asset_root.parent / DIGEST_CACHE_NAME),
@@ -135,7 +137,7 @@ def build_media_mode(binary: str | os.PathLike[str], model: str | os.PathLike[st
     """
     config = config.resolved()
     catalog = load_catalog(config.profile_dir)
-    assets = AssetStore(config.asset_root)
+    assets = AssetStore(config.asset_root, max_total_bytes=config.asset_max_total_bytes)
     if verifier is None:
         verifier = ModelVerifier(config.models_root, cache_path=config.digest_cache)
     validator = media_validator(catalog, models=verifier, asset_ref=assets.ref)

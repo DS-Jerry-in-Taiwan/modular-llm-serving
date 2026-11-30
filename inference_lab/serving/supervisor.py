@@ -35,7 +35,7 @@ class EngineEvent:
     switch event is recorded once the new engine is ready; ``from_profile`` is
     the profile key of the engine it replaced, ``started_at`` when the switch
     began (so ``at - started_at`` is the switch duration).  ``reason`` labels a
-    stop (``"switch"``, ``"idle"``, ``"stop"``).  Times come from the
+    stop (``"switch"``, ``"idle"``, ``"stop"``, ``"failed"``).  Times come from the
     supervisor's clock.
     """
 
@@ -95,25 +95,31 @@ class ResidentSupervisor:
         self._state = EngineState.STOPPED; self._lock = threading.RLock()
         self._clock = clock; self._events: list[EngineEvent] = []; self._switch_count = 0
 
+    # The read-only views below do not take ``_lock``: ``ensure`` holds it for
+    # the whole engine start (minutes for a model load), and status readers
+    # such as ``/api/v2/info`` must not wait for that.  Each view reads
+    # single attributes (atomic under the GIL), so it may be one transition
+    # old, never torn.
+
     @property
     def switch_count(self) -> int:
         """Number of completed engine switches (old engine stopped, new one ready)."""
-        with self._lock: return self._switch_count
+        return self._switch_count
 
     @property
     def events(self) -> tuple[EngineEvent, ...]:
         """Snapshot of the engine lifecycle event log, oldest first."""
-        with self._lock: return tuple(self._events)
+        return tuple(self._events)
 
     @property
     def state(self) -> EngineState:
-        with self._lock: return self._state
+        return self._state
 
     @property
     def current_profile(self) -> Any:
         """Profile of the ready resident engine, or ``None`` when none is ready."""
-        with self._lock:
-            return self._profile if self._state is EngineState.READY else None
+        state, profile = self._state, self._profile
+        return profile if state is EngineState.READY else None
 
     def start(self) -> None:
         """Start the default profile unless an engine is already ready."""
@@ -170,6 +176,25 @@ class ResidentSupervisor:
             finally:
                 if self._engine is engine: self._engine = None; self._profile = None
             raise
+
+    def mark_failed(self, engine: Engine) -> None:
+        """Record that the owned ``engine`` broke while serving a job.
+
+        Used when an engine could not restart itself (for example after an
+        out-of-memory error).  The engine is stopped and the supervisor goes to
+        ``FAILED`` with no owned engine, so the next ``ensure`` starts a fresh
+        one.  A call for an engine the supervisor no longer owns does nothing.
+        """
+        with self._lock:
+            if engine is None or engine is not self._engine: return
+            profile = self._profile
+            try:
+                engine.stop()
+            except Exception:
+                pass  # the engine is already broken; FAILED is recorded either way
+            finally:
+                self._engine = None; self._profile = None; self._state = EngineState.FAILED
+            self._events.append(EngineEvent("stop", profile_key(profile), self._clock(), reason="failed"))
 
     def require_ready(self) -> Engine:
         with self._lock:

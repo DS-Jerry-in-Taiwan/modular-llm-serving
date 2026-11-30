@@ -110,6 +110,8 @@ def loopback_authority(value):
 #: Request-size cap for raw asset uploads; the asset store applies its own limits.
 MEDIA_UPLOAD_MAX_BYTES = 64 * 1024 * 1024
 MEDIA_JSON_MAX_BYTES = 65536
+#: Default asset store size cap for ``--asset-max-gb`` (LRU eviction of unpinned assets above it).
+DEFAULT_ASSET_MAX_GB = 20.0
 #: HTTP status per media error code; anything unlisted is a 500.
 MEDIA_HTTP_STATUS = {
     "invalid_request": 400, "unknown_config": 422, "unsupported_parameters": 422, "asset_not_found": 404,
@@ -376,6 +378,8 @@ def main(argv=None):
     media.add_argument("--profile-dir", type=Path, default=DEFAULT_PROFILE_DIR)
     media.add_argument("--asset-root", type=Path, default=None, help="default: INFERENCE_LAB_ASSET_ROOT or ~/.cache/inference-lab/assets")
     media.add_argument("--idle-seconds", type=float, default=600.0, help="stop the resident engine after this idle time")
+    media.add_argument("--asset-max-gb", type=float, default=DEFAULT_ASSET_MAX_GB,
+                       help="asset store size cap; least recently used unpinned assets are evicted above it")
     args = parser.parse_args(argv)
     if not 0 <= args.port <= 65535:
         parser.error("port must be 0–65535")
@@ -385,6 +389,8 @@ def main(argv=None):
         parser.error("--comfyui-port must be 1–65535 and differ from --port")
     if not args.idle_seconds > 0:
         parser.error("--idle-seconds must be positive")
+    if not args.asset_max_gb > 0:
+        parser.error("--asset-max-gb must be positive")
     baseline_config = load_config(args.baseline_config)
     media_client = None
     if args.execution_mode == "resident":
@@ -393,6 +399,7 @@ def main(argv=None):
             mode = build_media_mode(args.binary, args.model, args.output_root, resident_config, MediaModeConfig(
                 comfyui_dir=args.comfyui_dir, comfyui_python=args.comfyui_python, comfyui_port=args.comfyui_port,
                 models_root=args.models_root, profile_dir=args.profile_dir, asset_root=args.asset_root,
+                asset_max_total_bytes=int(args.asset_max_gb * 1024 ** 3),
                 idle_seconds=args.idle_seconds), state_path=args.state_path)
             manager, media_client = mode.manager, mode.client
         else:

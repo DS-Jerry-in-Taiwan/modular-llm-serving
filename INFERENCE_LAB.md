@@ -188,7 +188,7 @@ PYTHONDONTWRITEBYTECODE=1 venv/bin/python -m inference_lab.demo --execution-mode
   --comfyui-dir ~/apps/ComfyUI --comfyui-port 8190
 ```
 
-The ComfyUI install, its Python (`<comfyui-dir>/venv/bin/python`), models root, asset store (`~/.cache/inference-lab/assets`) and idle timeout (`--idle-seconds`, default 600) are local flags, never request fields. Startup verifies every media model's SHA-256 before reporting ready; digests are cached in `~/.cache/inference-lab/model-digests.json` by path, size and mtime, so a restart rehashes only changed files. `/api/v2/info` reports `media_models` and the engine state, switch count and recent switch events.
+The ComfyUI install, its Python (`<comfyui-dir>/venv/bin/python`), models root, asset store (`~/.cache/inference-lab/assets`, capped by `--asset-max-gb`, default 20: least recently used assets not used by a queued or running job are evicted) and idle timeout (`--idle-seconds`, default 600) are local flags, never request fields. Startup verifies every media model's SHA-256 before reporting ready; digests are cached in `~/.cache/inference-lab/model-digests.json` by path, size and mtime, so a restart rehashes only changed files. `/api/v2/info` reports `media_models` and the engine state, switch count and recent switch events.
 
 The manual GPU smoke (not part of the unit suite) runs text → H3 `t2v` → H3 `extend` → text through HTTP and passes only with four completed jobs, exactly two engine switches and no out-of-memory; `--ltx-flf` adds one LTX-2.5 `flf` check. Evidence goes to `~/.cache/inference-lab/media-smoke/<timestamp>/`:
 

@@ -36,7 +36,7 @@ import threading
 import time
 from typing import Any, Callable, Deque
 
-from inference_lab.media_contract import MediaGenerationRequest, request_fingerprint
+from inference_lab.media_contract import ENGINE_START_FAILED, MediaGenerationRequest, request_fingerprint
 from inference_lab.v2_contracts import InferenceRequest
 
 from .supervisor import TEXT_PROFILE, EngineState, ResidentSupervisor
@@ -404,25 +404,23 @@ class AdmissionQueue:
             raise ValueError("deadline must be a finite monotonic timestamp")
 
         fingerprint = self._fingerprint(request)
+        if media:
+            # Config-level validation may hash multi-GB model files, so it
+            # runs outside the queue lock; the identity checks run again below.
+            with self._condition:
+                existing = self._existing_locked(request, fingerprint)
+            if existing is not None:
+                return existing
+            profile = self._media_profile(request)
         with self._condition:
-            if request.idempotency_key is not None:
-                previous = self._idempotency.get(request.idempotency_key)
-                if previous is not None:
-                    old_fingerprint, job = previous
-                    if old_fingerprint != fingerprint:
-                        raise AdmissionRejected("idempotency_conflict", "idempotency key is bound to another request")
-                    return JobHandle(self, job)
-            if self._closed:
-                raise AdmissionClosed()
-            if request.request_id in self._jobs:
-                raise DuplicateRequestId(request.request_id)
+            existing = self._existing_locked(request, fingerprint)
+            if existing is not None:
+                return existing
 
             if deadline is not None and deadline <= self.clock():
                 raise AdmissionRejected("deadline_exceeded", "request deadline has already expired")
 
-            if media:
-                profile = self._media_profile(request)
-            else:
+            if not media:
                 profile = self.text_profile
                 tokens = self._prompt_tokens(request.prompt, prompt_tokens)
                 if tokens + request.max_new_tokens > self.context_size:
@@ -453,6 +451,22 @@ class AdmissionQueue:
             self._condition.notify()
             self._deadline_wakeup.notify_all()
             return JobHandle(self, job)
+
+    def _existing_locked(self, request: Request, fingerprint: tuple[Any, ...]) -> JobHandle | None:
+        """Idempotency, closed-queue and request-ID checks shared by both submit phases."""
+
+        if request.idempotency_key is not None:
+            previous = self._idempotency.get(request.idempotency_key)
+            if previous is not None:
+                old_fingerprint, job = previous
+                if old_fingerprint != fingerprint:
+                    raise AdmissionRejected("idempotency_conflict", "idempotency key is bound to another request")
+                return JobHandle(self, job)
+        if self._closed:
+            raise AdmissionClosed()
+        if request.request_id in self._jobs:
+            raise DuplicateRequestId(request.request_id)
+        return None
 
     def _pin_inputs_locked(self, request: MediaGenerationRequest) -> tuple[str, ...]:
         ids = tuple(ref.asset_id for ref in request.input_assets)
@@ -698,6 +712,7 @@ class AdmissionQueue:
     def _execute(self, job: _Job) -> None:
         value: Any = None
         error: BaseException | None = None
+        engine: Any = None
 
         # The deadline watcher interrupts this job while it runs.
         try:
@@ -713,6 +728,13 @@ class AdmissionQueue:
                 value = self._invoke_runner(engine, job)
         except BaseException as exc:  # preserve runner failures in the result
             error = exc
+        if (engine is not None and isinstance(job.request, MediaGenerationRequest)
+                and getattr(error, "code", None) == ENGINE_START_FAILED):
+            # The engine could not restart itself inside the job (e.g. after an
+            # out-of-memory error): the supervisor must not stay READY.
+            mark_failed = getattr(self.supervisor, "mark_failed", None)
+            if callable(mark_failed):
+                mark_failed(engine)
 
         with self._condition:
             # No interrupt may reach the engine once this job's work is over,

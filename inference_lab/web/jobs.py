@@ -328,7 +328,7 @@ class ResidentDemoManager:
                  state_path=None, max_queue=16, request_timeout=1200,
                  source_commit=None, sink=None, verify_async=True,
                  media_engine_factory=None, media_validator=None, media_warmup=None,
-                 idle_seconds=600.0):
+                 idle_seconds=None):
         self.binary, self.model, self.output_root = Path(binary), Path(model), Path(output_root)
         self.config = copy.deepcopy(config)
         self.output_root.mkdir(parents=True, exist_ok=True)
@@ -356,6 +356,8 @@ class ResidentDemoManager:
         self.closing = False
         self.status, self.error, self.identity = ("checking" if verify_async else "ready"), None, None
         self.engine_factory = engine_factory or self._default_factory
+        # ``idle_seconds`` is ``None`` (engine stays resident, as before media
+        # mode) unless media mode passes its ``--idle-seconds``.
         # Media mode: the same supervisor and FIFO also serve media engine
         # profiles (``media_engine_factory(profile)``); ``media_warmup()``
         # verifies media model files before the service reports ready.
@@ -417,6 +419,9 @@ class ResidentDemoManager:
                 self.status, self.error = "blocked", safe_error(exc)
 
     def info(self):
+        # Read the engine view before taking ``self.lock``: submit, cancel and
+        # get also need that lock and must not queue behind a status read.
+        engine = self.engine_info()
         with self.lock:
             return {
                 "mode": self.mode, "contract_version": self.contract_version,
@@ -430,7 +435,7 @@ class ResidentDemoManager:
                 **({"media_models": {config_id: ("verified" if problem is None else "unavailable")
                                      for config_id, problem in self.media_models.items()}}
                    if self.media_models is not None else {}),
-                "engine": self.engine_info(),
+                "engine": engine,
             }
 
     def engine_info(self, max_events=50):
