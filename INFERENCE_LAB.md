@@ -178,6 +178,24 @@ The interface reports observed loading/generating/cleanup phases and non-stream 
 
 The latest 20 run summaries are retained in memory for the current server process. Full immutable manifests, per-configuration raw responses, server logs, resource samples and final run records remain under the ignored output directory after restart; browser history is not reconstructed from disk. Prompts and outputs are local evidence and are not sent to a cloud service. The server only binds `127.0.0.1`, accepts same-origin JSON POST requests up to 64 KB, and serves a fixed allowlist from `inference_lab/web/static/`. `inference_lab/demo.py` is the permanent public launcher; HTTP and job implementation live in `web/server.py` and `web/jobs.py`.
 
+### Media mode: text and video on one GPU owner
+
+`--execution-mode resident --media` serves the V2 text routes and the `/api/v2/media` routes from one admission queue and one resident supervisor. Text runs on the owned llama-server; the pinned engine profiles in `experiments/engine_profiles/` (H3 Sulphur-3 `t2v`/`extend`, LTX-2.5 `flf`) run on a ComfyUI process the supervisor starts and stops itself, switching engines only between jobs. Do not keep a hand-started ComfyUI running.
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 venv/bin/python -m inference_lab.demo --execution-mode resident --media \
+  --resident-config experiments/qwen38-27b-q4-gpu40.json --port 7860 \
+  --comfyui-dir ~/apps/ComfyUI --comfyui-port 8190
+```
+
+The ComfyUI install, its Python (`<comfyui-dir>/venv/bin/python`), models root, asset store (`~/.cache/inference-lab/assets`) and idle timeout (`--idle-seconds`, default 600) are local flags, never request fields. Startup verifies every media model's SHA-256 before reporting ready; digests are cached in `~/.cache/inference-lab/model-digests.json` by path, size and mtime, so a restart rehashes only changed files. `/api/v2/info` reports `media_models` and the engine state, switch count and recent switch events.
+
+The manual GPU smoke (not part of the unit suite) runs text → H3 `t2v` → H3 `extend` → text through HTTP and passes only with four completed jobs, exactly two engine switches and no out-of-memory; `--ltx-flf` adds one LTX-2.5 `flf` check. Evidence goes to `~/.cache/inference-lab/media-smoke/<timestamp>/`:
+
+```bash
+venv/bin/python scripts/media_gpu_smoke.py --ltx-flf
+```
+
 
 ## Converged implementation and fresh validation
 

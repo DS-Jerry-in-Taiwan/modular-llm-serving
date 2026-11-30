@@ -1,0 +1,30 @@
+# Standalone distribution of the media contract ONLY (ticket #55).
+#
+# This file is not the build of `inference_lab`: its project root is this
+# directory, and it ships exactly one top-level package, `media_contract`
+# (the directory `media_contract/` next to this file). Serving code under
+# `serving/`, `media/`, `web/` ... is never packaged.
+#
+#   pip install "git+https://github.com/DS-Jerry-in-Taiwan/modular-llm-serving@<tag>#subdirectory=inference_lab"
+#
+# See media_contract/README.md for the version / contract_version table.
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "media-contract"
+dynamic = ["version"]
+description = "Versioned media generation contract: types, MediaClient, FakeMediaClient, HttpMediaClient (stdlib only)."
+readme = "media_contract/README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[tool.setuptools]
+packages = ["media_contract"]
+include-package-data = false
+
+[tool.setuptools.dynamic]
+# Read statically from the source (no import at build time).
+version = { attr = "media_contract.version.PACKAGE_VERSION" }

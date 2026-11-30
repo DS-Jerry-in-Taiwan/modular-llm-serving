@@ -2,7 +2,7 @@
 
 ## 1. 專案簡介
 
-本專案提供一個可重跑的本機 LLM inference lab，以及一個可持續開發的 resident inference service。主要驗證環境是單機、單張 GPU、Qwen3.8-27B GGUF 與 pinned llama.cpp runtime。
+本專案提供一個可重跑的本機 LLM inference lab，以及一個可持續開發的 resident inference service。Service 是 multi-engine：文字由 pinned llama.cpp `llama-server`（Qwen3.8-27B GGUF）處理，影片生成由 ComfyUI（pinned engine profiles）處理，兩者在單機、單張 GPU 上由同一個 admission queue 與 resident supervisor 管理。
 
 ### 核心能力
 
@@ -11,6 +11,7 @@
 - **Resident serving**：以單一常駐 engine 提供多次請求，包含 admission、token/context budget、idempotency、cancellation、deadline 與 streaming。
 - **Durable job state**：將請求生命週期寫入 SQLite，並在重啟時對未完成工作採取明確 recovery policy。
 - **Observability 與 LLMOps gate**：保存關聯事件、phase metrics、evidence digest 與 provenance，並以離線 gate 驗證可接受性。
+- **Multi-engine media serving**：文字與 media 請求共用一個 FIFO；只在 job 之間做 engine switch，閒置後釋放 GPU。Media engine profiles 是 `experiments/engine_profiles/` 中的 pinned JSON；應用程式只透過 `MediaClient` seam（`media-contract` package）呼叫，assets 存放在 repo 之外。
 
 ### 執行模式
 
@@ -18,6 +19,7 @@
 | --- | --- | --- | --- |
 | V1 cold benchmark | 公平比較 24/40 GPU layers 與固定任務 | 每個工作建立、使用並清理自己的 `llama-server` | CLI、`/api/*` |
 | V2 resident service | 持續處理多次推論請求 | 啟動一次 engine，由 admission queue 管理請求 | `/api/v2/*` |
+| Multi-engine (`--media`) | 文字與影片生成共用一張 GPU | 同一 queue/supervisor 在 job 之間切換 llama-server 與 ComfyUI | `/api/v2/runs`、`/api/v2/media/*` |
 
 兩種模式共用模型與 runtime identity 驗證，但使用不同的 request/response contract。Modal + Gemma smoke/deployment path 另行保留，不屬於本機 Qwen serving runtime。
 
@@ -39,7 +41,7 @@
 | [`v1.0.0`](https://github.com/DS-Jerry-in-Taiwan/modular-llm-serving/releases/tag/v1.0.0) | 已發布、保留相容 | V1 local inference lab |
 | Modal/Gemma path | 獨立 legacy path | Modal deployment validation |
 
-V2 目前不包含 Kubernetes、autoscaling、multi-GPU、dynamic batching 或多模態生成。
+V2 目前不包含 Kubernetes、autoscaling、multi-GPU、dynamic batching、network exposure 或圖片生成；media 只支援 `t2v`、`extend`、`flf` 影片請求，HTTP 只綁定 loopback。
 
 詳細 release notes 請見 [GitHub Releases](https://github.com/DS-Jerry-in-Taiwan/modular-llm-serving/releases)。
 
@@ -53,7 +55,8 @@ flowchart LR
     Contract[V2 contracts\nrequest / response / stream]
     V1[V1 cold runner\nper-job llama-server]
     Queue[AdmissionQueue\nFIFO / budget / idempotency]
-    Supervisor[ResidentSupervisor\nstart / ready / stop]
+    Supervisor[ResidentSupervisor\nensure profile / engine switch / idle release]
+    Comfy[ComfyUIEngine\nmedia engine profiles]
     Runtime[llama.cpp llama-server\nLocalServer adapter]
     Response[Response / StreamEvent]
     Durable[(DurableJobStore)]
@@ -65,6 +68,7 @@ flowchart LR
     API --> V1
     V1 --> Runtime
     Queue --> Supervisor --> Runtime
+    Supervisor --> Comfy
     Runtime --> Response --> Client
     Queue --> Durable
     Runtime --> Observe
@@ -181,6 +185,9 @@ inference_lab/
 │   ├── streaming.py          # ordered chunks and terminal event
 │   └── observability.py      # correlated events, metrics, redaction
 ├── v2_contracts/             # request/response/event/error schemas
+├── media/                    # engine profiles, validation, AssetStore, ComfyUIEngine, graphs/
+├── media_contract/           # media contract + clients; pip-installable alone (README inside)
+├── pyproject.toml            # builds ONLY media_contract (`#subdirectory=inference_lab`)
 ├── llmops/
 │   ├── durable.py             # SQLite job ledger and recovery
 │   ├── ci_gate.py             # offline acceptance gate
@@ -188,6 +195,7 @@ inference_lab/
 └── web/
     ├── server.py              # /api/*, /api/v2/* and static serving
     ├── jobs.py                # DemoManager + ResidentDemoManager adapters
+    ├── media_mode.py          # text + media on one queue/supervisor
     └── static/                # browser UI and lifecycle display
 ```
 
@@ -198,6 +206,7 @@ inference_lab/
 | V1 固定 benchmark | `python -m inference_lab baseline` | `cli → evaluation.baseline → runtime → telemetry/artifacts` | repeated metrics、report、review evidence |
 | V1 Demo | `POST /api/runs` | `web.server → DemoManager → runtime.LocalServer` | variant runs、cleanup receipt |
 | V2 resident request | `POST /api/v2/runs` | `web.server → ResidentDemoManager → AdmissionQueue → ResidentSupervisor → engine` | durable job、response/events、terminal state |
+| Media generation | `POST /api/v2/media/jobs` | `web.server → LocalMediaClient → AdmissionQueue → ResidentSupervisor.ensure(profile) → ComfyUIEngine` | output asset、evidence digest、engine switch events |
 | V2 evaluation gate | CI/offline gate | `llmops.ci_gate → durable evidence/registry` | pass/fail gate、provenance report |
 | Modal legacy smoke | `modal deploy modal_llama_smoke.py` | Modal image + pinned llama.cpp server | deployment validation evidence |
 
@@ -266,5 +275,6 @@ curl -sS -X POST http://127.0.0.1:7860/api/v2/runs/demo-001/cancel \
 - [LLMOps ADR](docs/architecture/v2-llmops-adr.md)
 - [API integration ADR](docs/architecture/v2-integration-api-adr.md)
 - [UI integration ADR](docs/architecture/v2-integration-ui-adr.md)
+- [Architecture](ARCHITECTURE.md)
 - [Runbook](INFERENCE_LAB.md)
 - [Changelog](CHANGELOG.md)

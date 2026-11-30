@@ -68,3 +68,6 @@ docs/
 .vscode/
 *.swp
 .DS_Store
+# --- media-contract local builds (inference_lab/pyproject.toml) ---
+inference_lab/build/
+inference_lab/dist/
