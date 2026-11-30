@@ -19,7 +19,8 @@
   submits it (``POST /prompt``), polls ``GET /history/<id>`` at a bounded
   interval until a deadline, downloads the output with ``GET /view`` and
   stores it in the asset store as ``video/mp4``.  Cancellation calls
-  ``interrupt()`` (``POST /interrupt``).  A CUDA out-of-memory error maps to
+  ``interrupt()`` (``POST /interrupt``); an interrupt that does not answer
+  marks the engine unhealthy, like an out-of-memory error.  A CUDA out-of-memory error maps to
   ``out_of_memory`` and marks the engine unhealthy: ``ready()`` then returns
   ``False`` and the next ``run`` restarts ComfyUI before submitting.  Other
   engine failures map to ``engine_error`` with a bounded message; raw
@@ -608,10 +609,10 @@ class ComfyUIEngine:
         path = "/history/" + urllib.parse.quote(prompt_id, safe="")
         while True:
             if cancel_event.is_set():
-                self.interrupt()
+                self._interrupt_or_mark_unhealthy()
                 raise MediaError(CANCELLED, "media job was cancelled", request_id=rid)
             if self.clock() >= deadline:
-                self.interrupt()
+                self._interrupt_or_mark_unhealthy()
                 raise MediaError(DEADLINE_EXCEEDED, "media job deadline exceeded", request_id=rid)
             process = self._process
             if process is None or process.poll() is not None:
@@ -640,6 +641,12 @@ class ComfyUIEngine:
                 if status_info.get("completed"):
                     return entry
             cancel_event.wait(max(0.0, min(self.poll_interval, deadline - self.clock())))
+
+    def _interrupt_or_mark_unhealthy(self) -> None:
+        # A lost interrupt can leave the prompt running on the GPU after the job
+        # ended; restart before the next job instead of queueing behind it.
+        if not self.interrupt():
+            self._healthy = False
 
     def _raise_execution_error(self, status_info: Mapping[str, Any], rid: str, state: _RunState) -> None:
         detail: dict[str, Any] = {}
