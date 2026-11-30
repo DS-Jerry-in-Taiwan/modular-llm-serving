@@ -730,8 +730,9 @@ class AdmissionQueue:
             error = exc
         if (engine is not None and isinstance(job.request, MediaGenerationRequest)
                 and getattr(error, "code", None) == ENGINE_START_FAILED):
-            # The engine could not restart itself inside the job (e.g. after an
-            # out-of-memory error): the supervisor must not stay READY.
+            # The engine's fallback restart inside the job failed (the
+            # between-job restart normally runs first): the supervisor must
+            # not stay READY.
             mark_failed = getattr(self.supervisor, "mark_failed", None)
             if callable(mark_failed):
                 mark_failed(engine)
@@ -771,7 +772,9 @@ class AdmissionQueue:
             self._finish_locked(job, status)
         if engine is not None and isinstance(job.request, MediaGenerationRequest):
             # Restart an engine this job left unhealthy now, while the worker
-            # is still busy with this job, so the next job does not pay for it.
+            # is still busy with this job, so the restart is not counted in the
+            # next job's run. Queue deadlines count from submit, so a waiting
+            # job's clock still runs during the restart.
             try:
                 self.supervisor.restart_if_unhealthy(engine)
             except Exception:
