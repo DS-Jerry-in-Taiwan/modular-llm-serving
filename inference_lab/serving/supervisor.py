@@ -35,8 +35,8 @@ class EngineEvent:
     switch event is recorded once the new engine is ready; ``from_profile`` is
     the profile key of the engine it replaced, ``started_at`` when the switch
     began (so ``at - started_at`` is the switch duration).  ``reason`` labels a
-    stop (``"switch"``, ``"idle"``, ``"stop"``, ``"failed"``).  Times come from the
-    supervisor's clock.
+    stop (``"switch"``, ``"idle"``, ``"stop"``, ``"failed"``, ``"restart"``).
+    Times come from the supervisor's clock.
     """
 
     kind: str
@@ -195,6 +195,41 @@ class ResidentSupervisor:
             finally:
                 self._engine = None; self._profile = None; self._state = EngineState.FAILED
             self._events.append(EngineEvent("stop", profile_key(profile), self._clock(), reason="failed"))
+
+    def restart_if_unhealthy(self, engine: Engine) -> bool:
+        """Restart the owned ``engine`` between jobs when it reports ``needs_restart``.
+
+        The queue calls this after a job ends, so a restart after an
+        out-of-memory error or a lost interrupt is not charged to the next
+        job.  The same engine is stopped and started again (events: ``stop``
+        with reason ``"restart"``, then ``start``).  A failed restart stops the
+        engine and leaves ``FAILED`` with no owned engine (a ``stop`` event
+        with reason ``"failed"``); the next ``ensure`` starts a fresh one.
+        Returns whether a restart was attempted.  Engines without a
+        ``needs_restart`` attribute, and engines the supervisor no longer
+        owns, are left alone.
+        """
+        with self._lock:
+            if engine is None or engine is not self._engine or self._state is not EngineState.READY: return False
+            if not getattr(engine, "needs_restart", False): return False
+            key = profile_key(self._profile)
+            self._state = EngineState.STARTING
+            try:
+                engine.stop()
+                self._events.append(EngineEvent("stop", key, self._clock(), reason="restart"))
+                engine.start()
+                if not engine.ready(): raise SupervisorError("engine is not ready")
+            except Exception:
+                try:
+                    engine.stop()
+                except Exception:
+                    pass  # the engine is already broken; FAILED is recorded either way
+                self._engine = None; self._profile = None; self._state = EngineState.FAILED
+                self._events.append(EngineEvent("stop", key, self._clock(), reason="failed"))
+                return True
+            self._state = EngineState.READY
+            self._events.append(EngineEvent("start", key, self._clock()))
+            return True
 
     def require_ready(self) -> Engine:
         with self._lock:

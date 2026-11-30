@@ -769,6 +769,13 @@ class AdmissionQueue:
             job.value = value
             job.error = error
             self._finish_locked(job, status)
+        if engine is not None and isinstance(job.request, MediaGenerationRequest):
+            # Restart an engine this job left unhealthy now, while the worker
+            # is still busy with this job, so the next job does not pay for it.
+            try:
+                self.supervisor.restart_if_unhealthy(engine)
+            except Exception:
+                pass  # a failed restart leaves the supervisor FAILED; ensure recovers
 
     def _invoke_runner(self, engine: Any, job: _Job) -> Any:
         if isinstance(job.request, MediaGenerationRequest):

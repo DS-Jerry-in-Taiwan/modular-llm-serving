@@ -221,6 +221,18 @@ class MediaModeTests(unittest.TestCase):
                                          width=608, height=352, frames=56, seed=1, steps=6, guide=guide)
         return client.submit(request).wait(10)
 
+    def test_asset_cap_and_idle_seconds_reach_the_store_and_queue(self):
+        config = MediaModeConfig(comfyui_dir=self.config.comfyui_dir, models_root=self.config.models_root,
+                                 profile_dir=self.config.profile_dir, asset_root=self.root / "capped",
+                                 comfyui_port=18192, asset_max_total_bytes=4096, idle_seconds=42.0)
+        mode = build_media_mode("unused", "unused", self.root / "out2", TEXT_CONFIG, config,
+                                engine_factory=FakeTextEngine, comfyui_factory=FakeComfyUI, verify_async=False,
+                                source_commit="b" * 40, verifier=ModelVerifier(self.root / "models"))
+        self.addCleanup(mode.manager.shutdown)
+        self.assertEqual(mode.assets.max_total_bytes, 4096)
+        self.assertIs(mode.client.assets, mode.assets)  # the served store is the capped one
+        self.assertEqual(mode.manager.queue.idle_seconds, 42.0)
+
     def test_one_queue_and_supervisor_serve_text_and_media_with_two_switches(self):
         client = self.mode.client
         self.assertIs(client.queue, self.manager.queue)
@@ -306,6 +318,31 @@ class MediaModeCliTests(unittest.TestCase):
         self.assertEqual(calls["config"].comfyui_port, 18191)
         self.assertEqual(calls["config"].comfyui_dir, Path("/opt/ComfyUI"))
         self.assertEqual(calls["text_config"]["runtime"]["gpu_layers"], 40)
+
+    def capture_media_config(self, *extra):
+        calls = {}
+
+        class Stop(Exception):
+            pass
+
+        def fake_build(binary, model, output_root, text_config, config, **options):
+            calls["config"] = config
+            raise Stop()
+
+        with patch.object(web_server, "build_media_mode", fake_build), self.assertRaises(Stop):
+            web_server.main(["--execution-mode", "resident", "--media", "--comfyui-dir", "/opt/ComfyUI",
+                             "--resident-config", str(DEFAULT_PROFILE_DIR.parent / "qwen38-27b-q4-gpu40.json"),
+                             *extra])
+        return calls["config"]
+
+    def test_asset_cap_and_idle_flags_reach_the_media_config(self):
+        config = self.capture_media_config("--asset-max-gb", "2", "--idle-seconds", "30")
+        self.assertEqual(config.asset_max_total_bytes, 2 * 1024 ** 3)
+        self.assertEqual(config.idle_seconds, 30.0)
+
+    def test_default_asset_cap_is_set_in_the_served_path(self):
+        config = self.capture_media_config()
+        self.assertEqual(config.asset_max_total_bytes, int(web_server.DEFAULT_ASSET_MAX_GB * 1024 ** 3))
 
     def test_factory_refuses_unknown_engine_kinds(self):
         with tempfile.TemporaryDirectory() as temp:

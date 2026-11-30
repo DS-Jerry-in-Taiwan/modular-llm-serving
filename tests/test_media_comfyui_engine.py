@@ -7,6 +7,7 @@ import socket
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 from fake_comfyui import FakeComfyUI, FakeProcess, free_port, video_bytes
@@ -16,7 +17,7 @@ from inference_lab.media_contract import (
     CANCELLED, DEADLINE_EXCEEDED, ENGINE_ERROR, ENGINE_START_FAILED, OUT_OF_MEMORY, JobStatus, MediaError,
     MediaGenerationRequest, MediaGenerationResult,
 )
-from inference_lab.serving import ResidentSupervisor
+from inference_lab.serving import EngineState, ResidentSupervisor
 from inference_lab.serving.admission import AdmissionQueue
 
 CONFIG_ID = "comfy-h3-t2v-test"
@@ -373,6 +374,88 @@ class AdmissionEndToEndTests(EngineFixture, unittest.TestCase):
         self.assertEqual(outcome.code, CANCELLED)
         self.assertEqual(job.status(), JobStatus.CANCELLED)
         self.assertGreaterEqual(fake.interrupts, 1)
+
+
+class UnhealthyEngineRestartTests(EngineFixture, unittest.TestCase):
+    """An engine left unhealthy by a job restarts between jobs, not inside the next job's run."""
+
+    def make_queue(self, fake, *, launcher=None, interrupt=None):
+        models_root = self.tmp / "models"
+        self.profile = h3_profile(models_root)
+        engines = []
+
+        def factory(profile):
+            kwargs = {} if launcher is None else {"launcher": launcher}
+            engine, _ = self.make_engine(fake, **kwargs)
+            if interrupt is not None:
+                engine.interrupt = interrupt
+            engines.append(engine)
+            return engine
+
+        supervisor = ResidentSupervisor(factory, default_profile=self.profile)
+        queue = AdmissionQueue(supervisor, context_size=64, max_queue=4,
+                               media_validator=media_validator({CONFIG_ID: self.profile}, models_root=models_root,
+                                                               asset_exists=self.assets.exists))
+        self.addCleanup(queue.shutdown, stop_engine=True)
+        return LocalMediaClient(queue, self.assets), supervisor, engines
+
+    def wait_for_events(self, supervisor, *expected, timeout=5.0):
+        """Wait until the supervisor's events end with ``expected`` (kind, reason) pairs."""
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            tail = [(e.kind, e.reason) for e in supervisor.events][-len(expected):]
+            if tail == list(expected):
+                return
+            time.sleep(0.01)
+        self.fail(f"events do not end with {expected}: {supervisor.events}")
+
+    def test_oom_restart_happens_between_jobs(self):
+        fake = FakeComfyUI(behaviours=["oom", "complete"])
+        client, supervisor, engines = self.make_queue(fake)
+        self.assertEqual(client.submit(t2v("r-1")).wait(10).code, OUT_OF_MEMORY)
+        self.wait_for_events(supervisor, ("stop", "restart"), ("start", None))
+        self.assertEqual(len(fake.launches), 2)  # restarted before the next job was submitted
+        self.assertFalse(engines[0].needs_restart)
+        self.assertEqual(supervisor.state, EngineState.READY)
+
+        result = client.submit(t2v("r-2")).wait(10)
+        self.assertIsInstance(result, MediaGenerationResult, result)
+        self.assertEqual(engines[0].restarts, 0)  # the next run did not restart ComfyUI itself
+        self.assertFalse(self.evidence(result.evidence_sha256)["fields"]["engine_restarted"])
+        self.assertEqual(len(fake.launches), 2)
+        self.assertEqual(len(engines), 1)
+
+    def test_lost_interrupt_restart_happens_between_jobs(self):
+        fake = FakeComfyUI(behaviours=["hang", "complete"])
+        client, supervisor, engines = self.make_queue(fake, interrupt=lambda: False)
+        job = client.submit(t2v("r-cancel"))
+        self.assertTrue(fake.first_poll.wait(10))
+        job.cancel()
+        self.assertEqual(job.wait(10).code, CANCELLED)
+        self.wait_for_events(supervisor, ("stop", "restart"), ("start", None))
+        self.assertEqual(len(fake.launches), 2)
+        self.assertEqual(supervisor.state, EngineState.READY)
+
+    def test_failed_restart_fails_the_supervisor_and_the_next_job_gets_a_fresh_engine(self):
+        fake = FakeComfyUI(behaviours=["oom", "complete"])
+        launches = []
+
+        def launcher(argv, *, cwd, log_path):
+            launches.append(argv)
+            if len(launches) == 2:  # the restart after the OOM cannot launch ComfyUI
+                raise OSError("launch failed")
+            return fake.launcher(argv, cwd=cwd, log_path=log_path)
+
+        client, supervisor, engines = self.make_queue(fake, launcher=launcher)
+        self.assertEqual(client.submit(t2v("f-1")).wait(10).code, OUT_OF_MEMORY)
+        self.wait_for_events(supervisor, ("stop", "failed"))
+        self.assertEqual(supervisor.state, EngineState.FAILED)
+        self.assertIsNone(supervisor.current_profile)
+
+        result = client.submit(t2v("f-2")).wait(10)  # the failed restart does not fail this job
+        self.assertIsInstance(result, MediaGenerationResult, result)
+        self.assertEqual(supervisor.state, EngineState.READY)
+        self.assertEqual(len(engines), 2)  # a fresh engine replaced the broken one
 
 
 if __name__ == "__main__":
