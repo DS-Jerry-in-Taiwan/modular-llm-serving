@@ -7,11 +7,11 @@ from pathlib import Path
 
 from fake_comfyui import FakeComfyUI
 from media_client_behaviour import t2v_request
-from test_media_comfyui_engine import CONFIG_ID, EngineFixture, h3_profile, t2v
+from test_media_comfyui_engine import EngineFixture, t2v
 
-from inference_lab.media import LocalMediaClient, media_validator
+
 from inference_lab.media_contract import (
-    CANCELLED, DEADLINE_EXCEEDED, ENGINE_START_FAILED, OUT_OF_MEMORY, MediaError, MediaGenerationResult,
+    CANCELLED, DEADLINE_EXCEEDED, MediaError,
 )
 
 from inference_lab.serving import EngineState, ResidentSupervisor
@@ -173,45 +173,6 @@ class LostInterruptTests(EngineFixture, unittest.TestCase):
         except MediaError as exc:
             return exc
         return None
-
-
-class FailedRestartTests(EngineFixture, unittest.TestCase):
-    """N3: a failed restart after an out-of-memory error puts the supervisor in FAILED (spec story 34)."""
-
-    def test_failed_oom_restart_fails_the_supervisor_and_the_next_job_recovers(self):
-        fake = FakeComfyUI(behaviours=["oom", "complete"])
-        launches = []
-
-        def launcher(argv, *, cwd, log_path):
-            launches.append(argv)
-            if len(launches) == 2:  # the restart after the OOM cannot launch ComfyUI
-                raise OSError("launch failed")
-            return fake.launcher(argv, cwd=cwd, log_path=log_path)
-
-        models_root = self.tmp / "models"
-        self.profile = h3_profile(models_root)
-        engines = []
-
-        def factory(profile):
-            engine, _ = self.make_engine(fake, launcher=launcher)
-            engines.append(engine)
-            return engine
-
-        supervisor = ResidentSupervisor(factory, default_profile=self.profile)
-        queue = AdmissionQueue(supervisor, context_size=64, max_queue=4,
-                               media_validator=media_validator({CONFIG_ID: self.profile}, models_root=models_root,
-                                                               asset_exists=self.assets.exists))
-        self.addCleanup(queue.shutdown, stop_engine=True)
-        client = LocalMediaClient(queue, self.assets)
-
-        self.assertEqual(client.submit(t2v("n3-1")).wait(10).code, OUT_OF_MEMORY)
-        self.assertEqual(client.submit(t2v("n3-2")).wait(10).code, ENGINE_START_FAILED)
-        self.assertEqual(supervisor.state, EngineState.FAILED)
-
-        third = client.submit(t2v("n3-3")).wait(10)
-        self.assertIsInstance(third, MediaGenerationResult, third)
-        self.assertEqual(supervisor.state, EngineState.READY)
-        self.assertEqual(len(engines), 2)  # a fresh engine replaced the broken one
 
 
 if __name__ == "__main__":

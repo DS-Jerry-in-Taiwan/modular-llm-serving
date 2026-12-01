@@ -20,11 +20,14 @@
   interval until a deadline, downloads the output with ``GET /view`` and
   stores it in the asset store as ``video/mp4``.  Cancellation calls
   ``interrupt()`` (``POST /interrupt``); an interrupt that does not answer
-  marks the engine unhealthy, like an out-of-memory error.  A CUDA out-of-memory error maps to
-  ``out_of_memory`` and marks the engine unhealthy: ``ready()`` then returns
-  ``False`` and the next ``run`` restarts ComfyUI before submitting.  Other
-  engine failures map to ``engine_error`` with a bounded message; raw
-  tracebacks stay in the local evidence record and the process log.
+  marks the engine unhealthy, like an out-of-memory error.  A CUDA
+  out-of-memory error maps to ``out_of_memory`` and marks the engine
+  unhealthy: ``needs_restart`` becomes ``True`` and ``ready()`` returns
+  ``False``.  The supervisor then restarts the engine between jobs; if a
+  ``run`` still finds the engine unhealthy, it restarts ComfyUI before
+  submitting.  Other engine failures map to ``engine_error`` with a bounded
+  message; raw tracebacks stay in the local evidence record and the process
+  log.
 * **evidence** -- every run (success or failure) writes one canonical JSON
   ``EvidenceManifest`` to ``evidence_dir/<sha256>.json``; the result's
   ``evidence_sha256`` is the SHA-256 of exactly those bytes.
@@ -325,6 +328,12 @@ class ComfyUIEngine:
             if not self._healthy or self._process is None or self._process.poll() is not None:
                 return False
             return self._system_stats(self.http_timeout) is not None
+
+    @property
+    def needs_restart(self) -> bool:
+        """``True`` after an error left ComfyUI in a state it must restart from."""
+        process = self._process
+        return process is not None and (not self._healthy or process.poll() is not None)
 
     def stop(self) -> None:
         with self._lock:

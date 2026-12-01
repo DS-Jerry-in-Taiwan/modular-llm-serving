@@ -183,5 +183,77 @@ class TextUnchangedTests(unittest.TestCase):
         self.assertEqual(log, [("start", TEXT_PROFILE)])
 
 
+class SubmitDuringMediaValidationTests(unittest.TestCase):
+    """Media validation runs outside the queue lock; identity is checked again before queueing."""
+
+    def make(self, expected_validations):
+        self.entered = threading.Semaphore(0)
+        self.release = threading.Event()
+        self.addCleanup(self.release.set)
+
+        def gated_validator(request):  # stands in for a model hash
+            self.entered.release()
+            self.release.wait(10)
+            return request.config_id
+
+        engine = TextEngine([])
+        queue = AdmissionQueue(ResidentSupervisor(lambda profile: engine), context_size=64, max_queue=8,
+                               media_validator=gated_validator, idle_seconds=None)
+        self.addCleanup(queue.shutdown)
+        self.expected_validations = expected_validations
+        return queue
+
+    def submit_in_thread(self, queue, request):
+        outcome = {}
+
+        def run():
+            try:
+                outcome["handle"] = queue.submit(request)
+            except Exception as exc:
+                outcome["error"] = exc
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        return thread, outcome
+
+    def wait_until_validating(self):
+        for _ in range(self.expected_validations):
+            self.assertTrue(self.entered.acquire(timeout=5), "submit never reached media validation")
+
+    def test_request_id_taken_during_validation_rejects_the_validated_request(self):
+        queue = self.make(expected_validations=1)
+        thread, outcome = self.submit_in_thread(queue, t2v_request("shared-id"))
+        self.wait_until_validating()
+        queue.submit(text("shared-id"))  # text admission has no slow validation and takes the ID first
+        self.release.set()
+        thread.join(5)
+        self.assertIsInstance(outcome.get("error"), AdmissionRejected, outcome)
+        self.assertEqual(outcome["error"].code, "idempotency_conflict")
+        self.assertIsInstance(queue.get("shared-id").request, InferenceRequest)
+
+    def test_concurrent_idempotent_retries_during_validation_make_one_job(self):
+        queue = self.make(expected_validations=2)
+        first = self.submit_in_thread(queue, t2v_request("m1", idempotency_key="k1"))
+        again = self.submit_in_thread(queue, t2v_request("m1", idempotency_key="k1"))
+        self.wait_until_validating()  # both submits are past the first identity check
+        self.release.set()
+        for thread, _ in (first, again):
+            thread.join(5)
+        outcomes = [first[1], again[1]]
+        self.assertTrue(all("handle" in o for o in outcomes), outcomes)
+        self.assertEqual({o["handle"].request_id for o in outcomes}, {"m1"})
+        self.assertIs(outcomes[0]["handle"]._job, outcomes[1]["handle"]._job)
+
+    def test_queue_closed_during_validation_rejects_the_request(self):
+        queue = self.make(expected_validations=1)
+        thread, outcome = self.submit_in_thread(queue, t2v_request("late"))
+        self.wait_until_validating()
+        queue.shutdown(timeout=5)
+        self.release.set()
+        thread.join(5)
+        self.assertEqual(getattr(outcome.get("error"), "code", None), "admission_closed", outcome)
+        self.assertIsNone(queue.get("late"))
+
+
 if __name__ == "__main__":
     unittest.main()
