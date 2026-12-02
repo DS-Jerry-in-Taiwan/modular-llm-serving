@@ -14,6 +14,15 @@ from inference_lab.v2_contracts import InferenceRequest
 MEDIA = "fake-t2v"
 
 
+def returns_within(test, fn, seconds=1.0):
+    out = {}
+    worker = threading.Thread(target=lambda: out.setdefault("value", fn()), daemon=True)
+    worker.start()
+    worker.join(seconds)
+    test.assertFalse(worker.is_alive(), f"call still blocked after {seconds} s")
+    return out.get("value")
+
+
 class TextEngine:
     def __init__(self, log, gate=None):
         self.log, self.gate = log, gate
@@ -253,6 +262,48 @@ class SubmitDuringMediaValidationTests(unittest.TestCase):
         thread.join(5)
         self.assertEqual(getattr(outcome.get("error"), "code", None), "admission_closed", outcome)
         self.assertIsNone(queue.get("late"))
+
+
+class MediaValidationOutsideQueueLockTests(unittest.TestCase):
+    def test_slow_media_validation_does_not_block_the_queue(self):
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def slow_validator(request):  # stands in for a multi-GB model hash
+            entered.set()
+            release.wait(10)
+            return request.config_id
+
+        queue = AdmissionQueue(ResidentSupervisor(lambda profile: None), context_size=64,
+                               media_validator=slow_validator, idle_seconds=None)
+        self.addCleanup(queue.shutdown)
+        submitter = threading.Thread(target=self._submit_quietly, args=(queue, t2v_request("m1")), daemon=True)
+        submitter.start()
+        self.addCleanup(lambda: (release.set(), submitter.join(5)))
+        self.assertTrue(entered.wait(5))
+        returns_within(self, lambda: (queue.queued, queue.get("other"), queue.cancel("other")))
+
+    @staticmethod
+    def _submit_quietly(queue, request):
+        try:
+            queue.submit(request)
+        except Exception:
+            pass  # the queue may close first during cleanup; this test only checks that readers do not wait
+
+    def test_idempotent_retry_is_still_one_job(self):
+        calls = []
+
+        def validator(request):
+            calls.append(request.request_id)
+            return request.config_id
+
+        queue = AdmissionQueue(ResidentSupervisor(lambda profile: None), context_size=64, max_queue=4,
+                               media_validator=validator, idle_seconds=None)
+        self.addCleanup(queue.shutdown)
+        first = queue.submit(t2v_request("m1", idempotency_key="k1"))
+        again = queue.submit(t2v_request("m1", idempotency_key="k1"))
+        self.assertEqual(first.request_id, again.request_id)
+        self.assertEqual(calls, ["m1"])
 
 
 if __name__ == "__main__":

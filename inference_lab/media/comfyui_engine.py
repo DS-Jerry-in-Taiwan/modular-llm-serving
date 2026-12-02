@@ -332,8 +332,9 @@ class ComfyUIEngine:
     @property
     def needs_restart(self) -> bool:
         """``True`` after an error left ComfyUI in a state it must restart from."""
-        process = self._process
-        return process is not None and (not self._healthy or process.poll() is not None)
+        with self._lock:
+            process = self._process
+            return process is not None and (not self._healthy or process.poll() is not None)
 
     def stop(self) -> None:
         with self._lock:

@@ -389,8 +389,9 @@ def main(argv=None):
         parser.error("--comfyui-port must be 1–65535 and differ from --port")
     if not args.idle_seconds > 0:
         parser.error("--idle-seconds must be positive")
-    if not args.asset_max_gb > 0:
-        parser.error("--asset-max-gb must be positive")
+    asset_max_bytes = args.asset_max_gb * 1024 ** 3  # 1e308 GB overflows to inf
+    if not (math.isfinite(asset_max_bytes) and asset_max_bytes >= 1):
+        parser.error("--asset-max-gb must be a finite size of at least one byte")
     baseline_config = load_config(args.baseline_config)
     media_client = None
     if args.execution_mode == "resident":
@@ -399,7 +400,7 @@ def main(argv=None):
             mode = build_media_mode(args.binary, args.model, args.output_root, resident_config, MediaModeConfig(
                 comfyui_dir=args.comfyui_dir, comfyui_python=args.comfyui_python, comfyui_port=args.comfyui_port,
                 models_root=args.models_root, profile_dir=args.profile_dir, asset_root=args.asset_root,
-                asset_max_total_bytes=int(args.asset_max_gb * 1024 ** 3),
+                asset_max_total_bytes=int(asset_max_bytes),
                 idle_seconds=args.idle_seconds), state_path=args.state_path)
             manager, media_client = mode.manager, mode.client
         else:

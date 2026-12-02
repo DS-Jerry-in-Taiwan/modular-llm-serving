@@ -458,5 +458,40 @@ class UnhealthyEngineRestartTests(EngineFixture, unittest.TestCase):
         self.assertEqual(len(engines), 2)  # a fresh engine replaced the broken one
 
 
+class LostInterruptTests(EngineFixture, unittest.TestCase):
+    """An interrupt that does not answer must not leave the engine looking healthy."""
+
+    def hanging_engine(self, **kwargs):
+        engine, fake = self.make_engine(FakeComfyUI(behaviours=["hang"]), **kwargs)
+        engine.start()
+        engine.interrupt = lambda: False  # the interrupt is lost: the prompt may still use the GPU
+        return engine, fake
+
+    def test_cancel_with_lost_interrupt_marks_engine_unhealthy(self):
+        engine, fake = self.hanging_engine()
+        cancel = threading.Event()
+        outcome = {}
+        worker = threading.Thread(target=lambda: outcome.setdefault("error", self._run(engine, cancel)))
+        worker.start()
+        self.assertTrue(fake.first_poll.wait(5))
+        cancel.set()
+        worker.join(5)
+        self.assertEqual(outcome["error"].code, CANCELLED)
+        self.assertFalse(engine.ready())
+
+    def test_deadline_with_lost_interrupt_marks_engine_unhealthy(self):
+        engine, _ = self.hanging_engine(run_timeout_seconds=0.3)
+        self.assertEqual(self._run(engine, threading.Event()).code, DEADLINE_EXCEEDED)
+        self.assertFalse(engine.ready())
+
+    @staticmethod
+    def _run(engine, cancel):
+        try:
+            engine.run(t2v(), cancel)
+        except MediaError as exc:
+            return exc
+        return None
+
+
 if __name__ == "__main__":
     unittest.main()

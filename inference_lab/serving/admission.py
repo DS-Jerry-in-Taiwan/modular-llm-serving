@@ -31,6 +31,7 @@ from collections import deque
 from dataclasses import dataclass
 from enum import Enum
 import inspect
+import logging
 import math
 import threading
 import time
@@ -40,6 +41,8 @@ from inference_lab.media_contract import ENGINE_START_FAILED, MediaGenerationReq
 from inference_lab.v2_contracts import InferenceRequest
 
 from .supervisor import TEXT_PROFILE, EngineState, ResidentSupervisor
+
+_LOG = logging.getLogger(__name__)
 
 
 class AdmissionError(RuntimeError):
@@ -733,9 +736,7 @@ class AdmissionQueue:
             # The engine's fallback restart inside the job failed (the
             # between-job restart normally runs first): the supervisor must
             # not stay READY.
-            mark_failed = getattr(self.supervisor, "mark_failed", None)
-            if callable(mark_failed):
-                mark_failed(engine)
+            self.supervisor.mark_failed(engine)
 
         with self._condition:
             # No interrupt may reach the engine once this job's work is over,
@@ -778,7 +779,11 @@ class AdmissionQueue:
             try:
                 self.supervisor.restart_if_unhealthy(engine)
             except Exception:
-                pass  # a failed restart leaves the supervisor FAILED; ensure recovers
+                # Engine start/stop errors are handled inside the supervisor
+                # (it goes FAILED); anything reaching here is unexpected.  The
+                # next job still recovers: a READY supervisor's engine uses its
+                # in-run fallback restart, a FAILED one gets a fresh engine.
+                _LOG.exception("between-job engine restart raised an unexpected error")
 
     def _invoke_runner(self, engine: Any, job: _Job) -> Any:
         if isinstance(job.request, MediaGenerationRequest):

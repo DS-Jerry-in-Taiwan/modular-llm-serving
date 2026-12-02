@@ -4,6 +4,7 @@ Fake engines only.  Time is an injected fake clock; the worker's idle check is
 driven either synchronously through ``release_if_idle`` or by the worker
 re-reading the fake clock every few milliseconds (``idle_poll_seconds``).
 """
+import tempfile
 import threading
 import unittest
 
@@ -12,10 +13,15 @@ from inference_lab.serving.admission import AdmissionQueue, AdmissionStatus
 from inference_lab.serving.supervisor import EngineEvent
 from inference_lab.media_contract import MediaGenerationRequest
 from inference_lab.v2_contracts import InferenceRequest
+from inference_lab.web.jobs import ResidentDemoManager
 
 H3 = "h3"
 LTX = "ltx"
 WAIT = 5  # generous upper bound for a signal that should arrive at once
+
+
+TEXT_MANAGER_CONFIG = {"model": {"filename": "q.gguf"},
+                       "runtime": {"revision": "a" * 40, "context_size": 128, "gpu_layers": 0, "threads": 1, "parallel": 1}}
 
 
 class FakeClock:
@@ -266,6 +272,16 @@ class SupervisorSwitchCounterTests(unittest.TestCase):
             ("start", "text"), ("stop", "text"), ("start", "h3"), ("switch", "h3"),
             ("stop", "h3"), ("start", "text"),
         ])
+
+
+class TextOnlyIdleTests(unittest.TestCase):
+    def test_text_only_manager_keeps_its_engine_resident(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        manager = ResidentDemoManager("u", "u", temp.name, TEXT_MANAGER_CONFIG, engine_factory=LoggedEngine,
+                                      verify_async=False, source_commit="b" * 40)
+        self.addCleanup(manager.shutdown)
+        self.assertIsNone(manager.queue.idle_seconds)
 
 
 if __name__ == "__main__":
