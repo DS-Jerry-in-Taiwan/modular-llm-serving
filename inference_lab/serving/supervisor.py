@@ -17,6 +17,12 @@ class SupervisorError(RuntimeError): pass
 
 
 class Engine(Protocol):
+    """What the supervisor needs from an engine.
+
+    An engine may also have a boolean ``needs_restart`` attribute (ComfyUI
+    does): when true after a job, ``restart_if_unhealthy`` restarts it.
+    Engines without it are never restarted between jobs.
+    """
     def start(self) -> None: ...
     def ready(self) -> bool: ...
     def stop(self) -> None: ...
@@ -91,15 +97,43 @@ class ResidentSupervisor:
                  clock: Callable[[], float] = time.monotonic):
         self._legacy = _accepts_no_arguments(factory)
         self._factory = factory; self._default_profile = default_profile
-        self._engine = None; self._profile = None
-        self._state = EngineState.STOPPED; self._lock = threading.RLock()
+        self._engine = None
+        # ``(state, profile)`` is one tuple, replaced in one assignment, so a
+        # reader without the lock never sees the state of one transition with
+        # the profile of another.
+        self._status: tuple[EngineState, Any] = (EngineState.STOPPED, None)
+        self._lock = threading.RLock()
         self._clock = clock; self._events: list[EngineEvent] = []; self._switch_count = 0
+
+    @property
+    def _state(self) -> EngineState:
+        return self._status[0]
+
+    @property
+    def _profile(self) -> Any:
+        return self._status[1]
+
+    def _set_locked(self, state: EngineState, profile: Any = ...) -> None:
+        """Change the state (and the profile, when given) in one assignment."""
+        self._status = (state, self._status[1] if profile is ... else profile)
+
+    def _fail_locked(self, engine: Engine, key: Hashable) -> None:
+        """Stop a broken owned ``engine`` and go to ``FAILED`` with no owned engine."""
+        try:
+            engine.stop()
+        except Exception:
+            pass  # the engine is already broken; FAILED is recorded either way
+        finally:
+            self._engine = None; self._set_locked(EngineState.FAILED, None)
+        self._events.append(EngineEvent("stop", key, self._clock(), reason="failed"))
 
     # The read-only views below do not take ``_lock``: ``ensure`` holds it for
     # the whole engine start (minutes for a model load), and status readers
-    # such as ``/api/v2/info`` must not wait for that.  Each view reads
-    # single attributes (atomic under the GIL), so it may be one transition
-    # old, never torn.
+    # such as ``/api/v2/info`` must not wait for that.  ``status`` and
+    # ``current_profile`` read state and profile together, from one tuple, so
+    # they may be one transition old but never mix two transitions.  The
+    # other views are separate reads: ``events`` and ``switch_count`` may be
+    # one transition behind ``status``.
 
     @property
     def switch_count(self) -> int:
@@ -116,10 +150,15 @@ class ResidentSupervisor:
         return self._state
 
     @property
+    def status(self) -> tuple[EngineState, Any]:
+        """``(state, profile)`` read together; the profile is ``None`` unless ``READY``."""
+        state, profile = self._status
+        return state, (profile if state is EngineState.READY else None)
+
+    @property
     def current_profile(self) -> Any:
         """Profile of the ready resident engine, or ``None`` when none is ready."""
-        state, profile = self._state, self._profile
-        return profile if state is EngineState.READY else None
+        return self.status[1]
 
     def start(self) -> None:
         """Start the default profile unless an engine is already ready."""
@@ -159,44 +198,36 @@ class ResidentSupervisor:
 
     def _start_locked(self, profile) -> None:
         if self._state in {EngineState.STARTING, EngineState.STOPPING}: raise SupervisorError("engine transition in progress")
-        self._state = EngineState.STARTING
+        self._set_locked(EngineState.STARTING)
         engine = None
         try:
             engine = self._build(profile)
             if self._engine is not None: raise SupervisorError("owned engine already exists")
-            self._engine = engine; self._profile = profile
+            self._engine = engine; self._set_locked(EngineState.STARTING, profile)
             engine.start()
             if not engine.ready(): raise SupervisorError("engine is not ready")
-            self._state = EngineState.READY
+            self._set_locked(EngineState.READY)
             self._events.append(EngineEvent("start", profile_key(profile), self._clock()))
         except Exception:
-            self._state = EngineState.FAILED
+            self._set_locked(EngineState.FAILED)
             try:
                 if engine is not None: engine.stop()
             finally:
-                if self._engine is engine: self._engine = None; self._profile = None
+                if self._engine is engine: self._engine = None; self._set_locked(EngineState.FAILED, None)
             raise
 
     def mark_failed(self, engine: Engine) -> None:
         """Record that the owned ``engine`` broke while serving a job.
 
-        Used when an engine could not restart itself (for example after an
-        out-of-memory error).  The engine is stopped and the supervisor goes to
+        Used when the engine's own fallback restart inside a job failed.  The engine is stopped and the supervisor goes to
         ``FAILED`` with no owned engine, so the next ``ensure`` starts a fresh
         one.  A call for an engine the supervisor no longer owns does nothing.
         """
         with self._lock:
             if engine is None or engine is not self._engine: return
-            profile = self._profile
-            try:
-                engine.stop()
-            except Exception:
-                pass  # the engine is already broken; FAILED is recorded either way
-            finally:
-                self._engine = None; self._profile = None; self._state = EngineState.FAILED
-            self._events.append(EngineEvent("stop", profile_key(profile), self._clock(), reason="failed"))
+            self._fail_locked(engine, profile_key(self._profile))
 
-    def restart_if_unhealthy(self, engine: Engine) -> bool:
+    def restart_if_unhealthy(self, engine: Engine) -> None:
         """Restart the owned ``engine`` between jobs when it reports ``needs_restart``.
 
         The queue calls this after a job ends, so a restart after an
@@ -205,31 +236,24 @@ class ResidentSupervisor:
         with reason ``"restart"``, then ``start``).  A failed restart stops the
         engine and leaves ``FAILED`` with no owned engine (a ``stop`` event
         with reason ``"failed"``); the next ``ensure`` starts a fresh one.
-        Returns whether a restart was attempted.  Engines without a
-        ``needs_restart`` attribute, and engines the supervisor no longer
-        owns, are left alone.
+        Engines without a ``needs_restart`` attribute, and engines the
+        supervisor no longer owns, are left alone.
         """
         with self._lock:
-            if engine is None or engine is not self._engine or self._state is not EngineState.READY: return False
-            if not getattr(engine, "needs_restart", False): return False
+            if engine is None or engine is not self._engine or self._state is not EngineState.READY: return
+            if not getattr(engine, "needs_restart", False): return
             key = profile_key(self._profile)
-            self._state = EngineState.STARTING
+            self._set_locked(EngineState.STARTING)
             try:
                 engine.stop()
                 self._events.append(EngineEvent("stop", key, self._clock(), reason="restart"))
                 engine.start()
                 if not engine.ready(): raise SupervisorError("engine is not ready")
             except Exception:
-                try:
-                    engine.stop()
-                except Exception:
-                    pass  # the engine is already broken; FAILED is recorded either way
-                self._engine = None; self._profile = None; self._state = EngineState.FAILED
-                self._events.append(EngineEvent("stop", key, self._clock(), reason="failed"))
-                return True
-            self._state = EngineState.READY
+                self._fail_locked(engine, key)
+                return
+            self._set_locked(EngineState.READY)
             self._events.append(EngineEvent("start", key, self._clock()))
-            return True
 
     def require_ready(self) -> Engine:
         with self._lock:
@@ -244,12 +268,12 @@ class ResidentSupervisor:
             self._stop_locked(reason)
 
     def _stop_locked(self, reason: str = "stop") -> None:
-        engine = self._engine; profile = self._profile; self._state = EngineState.STOPPING
+        engine = self._engine; profile = self._profile; self._set_locked(EngineState.STOPPING)
         try:
             if engine is not None: engine.stop()
         except Exception:
-            self._state = EngineState.FAILED
+            self._set_locked(EngineState.FAILED)
             raise
-        self._engine = None; self._profile = None; self._state = EngineState.STOPPED
+        self._engine = None; self._set_locked(EngineState.STOPPED, None)
         if engine is not None:
             self._events.append(EngineEvent("stop", profile_key(profile), self._clock(), reason=reason))

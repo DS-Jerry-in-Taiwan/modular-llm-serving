@@ -389,8 +389,8 @@ def main(argv=None):
         parser.error("--comfyui-port must be 1–65535 and differ from --port")
     if not args.idle_seconds > 0:
         parser.error("--idle-seconds must be positive")
-    if not args.asset_max_gb > 0:
-        parser.error("--asset-max-gb must be positive")
+    if not (math.isfinite(args.asset_max_gb) and args.asset_max_gb * 1024 ** 3 >= 1):
+        parser.error("--asset-max-gb must be a finite size of at least one byte")
     baseline_config = load_config(args.baseline_config)
     media_client = None
     if args.execution_mode == "resident":

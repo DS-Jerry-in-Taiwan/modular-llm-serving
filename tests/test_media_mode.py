@@ -344,6 +344,11 @@ class MediaModeCliTests(unittest.TestCase):
         config = self.capture_media_config()
         self.assertEqual(config.asset_max_total_bytes, int(web_server.DEFAULT_ASSET_MAX_GB * 1024 ** 3))
 
+    def test_asset_cap_that_rounds_to_zero_bytes_is_a_cli_error(self):
+        for value in ("1e-12", "0", "-1", "nan", "inf"):
+            with self.subTest(value=value), self.assertRaises(SystemExit), patch("sys.stderr"):
+                self.capture_media_config("--asset-max-gb", value)
+
     def test_factory_refuses_unknown_engine_kinds(self):
         with tempfile.TemporaryDirectory() as temp:
             factory = media_engine_factory(MediaModeConfig(comfyui_dir=Path(temp)), AssetStore(Path(temp) / "a"))

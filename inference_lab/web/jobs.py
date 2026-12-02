@@ -441,12 +441,12 @@ class ResidentDemoManager:
     def engine_info(self, max_events=50):
         """Resident engine state, switch count and the latest lifecycle events (no paths, no logs)."""
         supervisor = self.supervisor
-        current = supervisor.current_profile
+        state, current = supervisor.status  # one read: state and profile always match
         def label(value):
             return None if value is None else str(value)
         events = [{"kind": e.kind, "profile": label(e.profile), "at": e.at, "from_profile": label(e.from_profile),
                    "started_at": e.started_at, "reason": e.reason} for e in supervisor.events[-max_events:]]
-        return {"state": supervisor.state.value, "profile": label(None if current is None else profile_key(current)),
+        return {"state": state.value, "profile": label(None if current is None else profile_key(current)),
                 "switch_count": supervisor.switch_count, "events": events}
 
     @staticmethod
