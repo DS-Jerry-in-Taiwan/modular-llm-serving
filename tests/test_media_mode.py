@@ -345,7 +345,7 @@ class MediaModeCliTests(unittest.TestCase):
         self.assertEqual(config.asset_max_total_bytes, int(web_server.DEFAULT_ASSET_MAX_GB * 1024 ** 3))
 
     def test_asset_cap_that_rounds_to_zero_bytes_is_a_cli_error(self):
-        for value in ("1e-12", "0", "-1", "nan", "inf"):
+        for value in ("1e-12", "0", "-1", "nan", "inf", "1e308"):
             with self.subTest(value=value), self.assertRaises(SystemExit), patch("sys.stderr"):
                 self.capture_media_config("--asset-max-gb", value)
 
